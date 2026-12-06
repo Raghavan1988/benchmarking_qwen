@@ -178,7 +178,8 @@ def test_read_summary_and_table(tmp_path, cfg):
           "verdict": step1.judge(rows, SLO)}
     failed = {"layout": step1.expand_layout(cfg, "L4a"), "error": "RuntimeError: server exited"}
     table = step1.format_table([ok, failed])
-    assert "p99 PASS (< 4,000 ms)" in table
+    assert "3,900" in table                      # numbers only, no verdict labels
+    assert "PASS" not in table and "FAIL" not in table
     assert "ERROR: RuntimeError: server exited" in table
 
 
@@ -229,7 +230,7 @@ def test_table_shows_rates(step2, tmp_path):
     result = {"layout": step1.expand_layout(step2, "R0"), "rows": rows, "accept_len": None,
               "verdict": step1.judge(rows, step2["slo"])}
     assert "r=0.333" in step1.format_table([result])
-    assert "p90 PASS p99 FAIL (< 4,000 ms)" in step1.format_table([result])
+    assert "3,500" in step1.format_table([result]) and "4,500" in step1.format_table([result])
 
 
 # --- Step 3: fleet test ---------------------------------------------------------------
