@@ -1,6 +1,7 @@
 # Qwen3.8-27B on H200: benchmarking progress report
 
-As of 2026-12-05. Status: Step 1 layout L0 measured; other layouts not run yet.
+As of 2026-12-05. Status: Step 1 layout L0 measured; Step 2 (steady random arrivals) running;
+other layouts not run yet.
 
 ## Summary
 
@@ -9,15 +10,22 @@ time: p99 end-to-end (E2E) latency is **3.10 s** for a call with 27,000 input an
 1,000 output tokens. The layout is BF16 weights, tensor parallelism 8 (TP 8), and the
 model's built-in MTP speculative decoding, served with SGLang 1.0.0.
 
-With two concurrent requests, p99 rises to **4.21 s** and misses the target. Holding p99
-under 4 s therefore limits each 8-GPU replica to about 0.41 requests/s, so **1 QPS of LLM
-calls at this latency needs 24 H200s** (3 replicas × 8 GPUs).
+With two concurrent requests, p99 rises to **4.21 s** and misses the target, while p90
+(3.93 s) still passes with little margin. The GPU count for 1 QPS of LLM calls therefore
+depends on which percentile the 4 s target applies to:
 
-The earlier benchmark found 16 GPUs per 1 QPS at a per-call p95 of 4.33 s. At the same
-relaxed target (p95, two requests per replica), this run also gives 16.
+| Target | Requests per replica | Throughput per 8-GPU replica | H200s per 1 QPS of LLM calls |
+|---|---|---|---|
+| p99 < 4 s | 1 | 0.409 req/s | **24** (3 replicas) |
+| p90 < 4 s | 2 (3.93 s, thin margin) | 0.633 req/s | 16 (2 replicas) |
 
-**For review:** whether the 4 s target applies at p99 or p95 (24 vs 16 GPUs per 1 QPS),
-and whether to run the FP8 layouts that could lower the p99 figure.
+**These are unvalidated baselines.** They divide 1 QPS by one replica's throughput under
+fixed concurrency, from 30 requests per level. They include no headroom or site failover,
+and nobody has yet measured latency when requests arrive at random times, as real traffic
+does. Step 2 measures exactly that and is running now.
+
+**For review:** whether the 4 s target applies at p90 or p99. FP8 weights are out of scope
+by decision, so all layouts stay BF16.
 
 ## Goal and workload
 
@@ -63,8 +71,8 @@ Step 1 measures the fastest single call each layout can deliver. A layout that m
 4 s with one request at a time only gets slower under load, so it is dropped before the
 load tests.
 
-**Model.** `Qwen/Qwen3.8-27B` (BF16, 56 GB) and `Qwen/Qwen3.8-27B-FP8` (31 GB) from
-Hugging Face. Speculative decoding uses the model's built-in MTP head (SGLang `NEXTN`);
+**Model.** `Qwen/Qwen3.8-27B` (BF16, 56 GB) from Hugging Face. FP8 weights are out of scope
+by decision. Speculative decoding uses the model's built-in MTP head (SGLang `NEXTN`);
 no EAGLE-3 draft model exists for this model.
 
 **Layouts.** All on H200 and all with speculative decoding; each changes one setting:
@@ -72,9 +80,9 @@ no EAGLE-3 draft model exists for this model.
 | Layout | TP (GPUs) | Weights | Purpose | Status |
 |---|---|---|---|---|
 | L0 | 8 | BF16 | Reproduce the earlier benchmark (p95 4.33 s at 2 users) | **Run** |
-| L2 | 8 | FP8 | Fastest likely layout | Not run |
-| L3 | 4 | FP8 | Can a 4-GPU replica pass? | Not run |
-| L4a / L4b | winner's | winner's | MTP drafting 2 vs 5 steps ahead | Not run |
+| L2 | 8 | FP8 | Fastest likely layout | Dropped: no FP8, by decision |
+| L3 | 4 | FP8 | Can a 4-GPU replica pass? | Dropped: no FP8, by decision |
+| L4a / L4b | 8 | BF16 | MTP drafting 2 vs 5 steps ahead (L0 uses 3) | Not run |
 
 A no-speculative-decoding layout was dropped by decision; the earlier benchmark already
 measured that case (6.34 s).
@@ -130,16 +138,17 @@ steps now measured instead of estimated:
 **Benchmark summary.** Input 27,000 tokens; output 1,000 tokens forced; users
 (concurrent requests) 1 and 2; 30 requests per level.
 
-| Layout | Users | p95 E2E per LLM call (request of 6 calls) | p99 E2E per LLM call | Throughput per copy | GPUs for 1 QPS of LLM calls |
-|---|---|---|---|---|---|
-| 8 GPUs per replica (TP 8), with spec decoding | **1** | 3.00 s (18.0 s) | **3.10 s** | 0.409 req/s | **24** (3 copies × 8 GPUs) |
-| 8 GPUs per replica (TP 8), with spec decoding | 2 | 3.97 s (23.8 s) | 4.21 s | 0.633 req/s | 16 (2 copies × 8 GPUs) |
-| Earlier benchmark, same layout (25,000 input tokens) | 2 | 4.33 s (26 s) | not reported | 0.550 req/s | 16 (2 copies × 8 GPUs) |
+| Layout | Users | p90 E2E per LLM call | p95 E2E per LLM call (request of 6 calls) | p99 E2E per LLM call | Throughput per copy | GPUs for 1 QPS of LLM calls |
+|---|---|---|---|---|---|---|
+| 8 GPUs per replica (TP 8), with spec decoding | **1** | 2.95 s | 3.00 s (18.0 s) | **3.10 s** | 0.409 req/s | **24** (3 copies × 8 GPUs) |
+| 8 GPUs per replica (TP 8), with spec decoding | 2 | 3.93 s | 3.97 s (23.8 s) | 4.21 s | 0.633 req/s | 16 (2 copies × 8 GPUs) |
+| Earlier benchmark, same layout (25,000 input tokens) | 2 | not reported | 4.33 s (26 s) | not reported | 0.550 req/s | 16 (2 copies × 8 GPUs) |
 
-Only the 1-user row keeps **every** call under 4 s at p99. The 2-user row stays under
-4 s at p95 but not at p99.
+Both rows pass at p90. Only the 1-user row keeps calls under 4 s at p99. The request
+figures (× 6) describe a whole 6-call request; they do not enter the per-call sizing.
+"GPUs for 1 QPS" includes no headroom or failover.
 
-**GPUs for 1 QPS at this latency: 24 H200s.** One replica completes 0.409 calls/s with
+**GPUs for 1 QPS at p99 under 4 s: 24 H200s (baseline, to be confirmed by Step 2).** One replica completes 0.409 calls/s with
 p99 under 4 s, so 1 call/s needs 1 ÷ 0.409 = 2.44, rounded up to 3 replicas of 8 GPUs.
 This counts LLM calls. One user request per second (6 calls) would need 6 ÷ 0.409 = 14.7,
 rounded up to 15 replicas, or 120 H200s.
@@ -167,9 +176,9 @@ figures for one call:
 each call starts streaming after about 0.6 s.
 
 Under a strict p99 target, each replica can only take one request at a time, so the fleet
-is sized by latency rather than throughput. FP8 weights (layout L2) are the most likely
-way to allow two requests per replica under 4 s at p99, which would bring it down to
-16 GPUs per 1 QPS.
+is sized by latency rather than throughput. With FP8 out of scope, the remaining ways to
+fit two requests per replica under 4 s at p99 (16 GPUs per 1 QPS) are tuning the MTP draft
+length (L4a / L4b) and server settings such as the chunked-prefill size.
 
 ## Issues and caveats
 
@@ -207,27 +216,41 @@ container costs about $36 per hour.
 | **Total** | | **≈ $7** |
 
 The BF16 weights are now cached on a Modal volume, so later BF16 runs skip the download.
-L2 and L3 would each cost about $6–10, including a one-time 31 GB FP8 download.
+L4a and L4b would each cost about $6–10.
 
 ## Next steps and decisions needed
 
 **Decisions for the reviewer**
 
 1. **Target percentile.** At BF16, p99 under 4 s means 24 H200s per 1 QPS of LLM calls;
-   p95 under 4 s means 16.
-2. **Whether to run L2 (FP8, TP 8).** It was held back by decision. It is the most likely
-   way to keep p99 under 4 s with two requests per replica, which would halve the GPU
-   count.
+   p90 under 4 s means 16 (thin margin). Step 2 will confirm or correct both.
+
+FP8 weights were considered and dropped by decision (2026-12-05).
 
 **Next steps once decided**
 
-1. L2 (FP8, TP 8), then L3 (FP8, TP 4) if L2 passes with margin.
-2. Tune MTP draft length (L4a / L4b) on the winning layout.
-3. Step 2: a finer concurrency sweep (1, 2, 3) and steady random arrivals at the target
+1. Tune MTP draft length (L4a / L4b) on L0's layout.
+2. Step 2 (running): steady random arrivals at 1 QPS split over 2, 3 and 4 replicas;
+   then a finer concurrency sweep (1, 2, 3) and steady random arrivals at the target
    rate, to find the operating point under realistic traffic.
-4. Whole-request replay (3, 6 and 10 sequential calls with shared context), the basis for
+3. Whole-request replay (3, 6 and 10 sequential calls with shared context), the basis for
    final sizing.
-5. Quality check of FP8 against BF16 before adopting FP8.
+
+## Review feedback and changes
+
+An independent review of this report (kept locally, not in git) raised six points.
+
+| Review point | Response |
+|---|---|
+| 24 H200s is a rough starting point, not validated capacity | Agreed. The summary now labels it an unvalidated baseline. Step 2 tests it under steady random arrivals. |
+| No steady 1-QPS arrival test; queueing under random arrivals is untested | Agreed; this is the largest gap. Step 2 sends Poisson arrivals to one replica at its share of 1 QPS with 4, 3 and 2 replicas (0.25, 0.333 and 0.5 req/s). |
+| 30 requests is a weak sample for a tail percentile | Agreed. Step 2 uses 200 requests per rate. Repeated runs are still needed. |
+| The target in the review is p90, but the pass rule here is p99 | The percentile was never fixed. The report now shows p90 and p99 side by side, and Step 2 judges both. |
+| The 24-GPU figure has no headroom or failover | Agreed; it is a per-1-QPS figure by request. The report now says so wherever it appears. |
+| Qwen3.8-27B was benchmarked, not Qwen3.5-27B | The model owner chose Qwen3.8-27B. The two share architecture and size, but serving speed has not been compared. A Qwen3.5-27B run is available on request. |
+
+Replica scaling is still assumed: Step 2 tests one replica at its share of the load,
+assuming a router spreads requests evenly. Testing 2–4 replicas behind a router comes later.
 
 ## Where the data is
 
