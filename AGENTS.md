@@ -20,12 +20,14 @@ and how many GPUs that takes. Full write-up: [reports/step1_progress_2026-12-05.
 
 | Item | State |
 |------|-------|
-| Model | `Qwen/Qwen3.8-27B` (BF16) and `Qwen/Qwen3.8-27B-FP8`; speculative decoding uses the model's built-in MTP head (SGLang `NEXTN`). No EAGLE-3 draft exists for this model. |
+| Model | `Qwen/Qwen3.8-27B`, BF16 only (FP8 out of scope by decision); speculative decoding uses the model's built-in MTP head (SGLang `NEXTN`). No EAGLE-3 draft exists for this model. |
 | Serving stack | SGLang 1.0.0, image `lmsysorg/sglang:v1.0.0`, pinned in `configs/step1_latency.yaml` |
 | Step 1 (fastest single call per layout) | **L0 done:** BF16, TP 8, MTP → p99 **3.10 s** at 1 user (pass), 4.21 s at 2 users (fail) |
 | Sizing at that latency | **24 H200s per 1 QPS of LLM calls** at p99 < 4 s (16 at p95 < 4 s) |
-| Not run yet | L2 (FP8, TP 8), L3 (FP8, TP 4), L4a/b (MTP draft length); Step 2 load sweep; request-level replay |
-| Decisions pending | p99 vs p95 as the target; whether to run L2 (held back by decision) |
+| Step 2 (Poisson arrivals at 1 QPS split over 2–4 replicas) | Running; config `configs/step2_rate.yaml`, judged at p90 and p99 |
+| Not run yet | L4a/b (MTP draft length, BF16); request-level replay |
+| Decisions made | Qwen3.8-27B (not 3.5); no FP8 layouts; no no-spec-decoding layout |
+| Decisions pending | p90 vs p99 as the 4 s target |
 | Confidence | Medium-low: per-call benchmark at fixed low concurrency, 30 requests per level, one run |
 
 **Earlier track (paused):** RTX 4090 laptop plan in [PLAN_RTX4090.md](PLAN_RTX4090.md). The Qwen3-8B-FP8
@@ -264,7 +266,8 @@ reports/             * # committed summaries (no sensitive data)
 Step 1 on Modal (active track; needs `modal` logged in):
 ```bash
 ./run_tests.sh                                   # unit tests, no GPU
-python -m bench.step1 --layouts L0 L2            # free dry run: check config, print commands
+python -m bench.step1 --layouts L0 L4a           # free dry run: check config, print commands
+python -m bench.step1 --config configs/step2_rate.yaml --layouts R0   # Step 2 dry run
 modal run bench/modal_step1.py --layouts L0      # run one layout on 8×H200
 modal volume get qwen-bench-results <group>_<layout> results/   # fetch raw results
 ```
@@ -336,7 +339,7 @@ python -m sglang.bench_one_batch --model-path Qwen/<MODEL> --tp 8 \
 - [ ] Fill `configs/workload.yaml` (P50/P90/P99 calls, tokens, shared prefix length)
 - [ ] Fill `configs/slo.yaml` (per-call and request-level latency targets)
 - [x] Phase 0 environment pinned; manifest writer works (SGLang 1.0.0 image on Modal)
-- [ ] Phase 1 fixed-shape baselines for each model × layout — in progress: Qwen3.8-27B L0 done; L2, L3 not run
+- [ ] Phase 1 fixed-shape baselines for each model × layout — in progress: Qwen3.8-27B L0 done; Step 2 running; FP8 layouts dropped
 - [ ] Phase 2 saturation curves; operating points chosen
 - [ ] Phase 3 request-level replay at 0.5×–4× target load
 - [ ] Phase 4 optimization matrix (spec decode, FP8, chunked prefill, MoE options)
