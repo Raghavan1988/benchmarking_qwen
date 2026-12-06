@@ -10,16 +10,13 @@ time: p99 end-to-end (E2E) latency is **3.10 s** for a call with 27,000 input an
 model's built-in MTP speculative decoding, served with SGLang 1.0.0.
 
 With two concurrent requests, p99 rises to **4.21 s** and misses the target. Holding p99
-under 4 s therefore limits each 8-GPU replica to about 0.41 requests/s:
+under 4 s therefore limits each 8-GPU replica to about 0.41 requests/s, so **1 QPS of LLM
+calls at this latency needs 24 H200s** (3 replicas × 8 GPUs).
 
-- **1 QPS of LLM calls at this latency needs 24 H200s** (3 replicas × 8 GPUs).
-- **The 1% ramp (about 2 QPS with failover and buffer) needs 48 H200s.**
+The earlier benchmark found 16 GPUs per 1 QPS at a per-call p95 of 4.33 s. At the same
+relaxed target (p95, two requests per replica), this run also gives 16.
 
-The earlier estimate of 32 GPUs assumed a per-call p95 latency of 4.33 s. At the same
-relaxed target (p95, two requests per replica) this run also gives 16 GPUs per 1 QPS and
-32 for the ramp.
-
-**For review:** whether the 4 s target applies at p99 or p95 (48 vs 32 GPUs for the ramp),
+**For review:** whether the 4 s target applies at p99 or p95 (24 vs 16 GPUs per 1 QPS),
 and whether to run the FP8 layouts that could lower the p99 figure.
 
 ## Goal and workload
@@ -37,7 +34,6 @@ LLM call finishing in under 4 s. One user request makes several sequential calls
 | Input tokens per call (p90, rounded up) | 27,000 |
 | Output tokens per call (p90, rounded up) | 1,000 |
 | Latency target | E2E p99 < 4,000 ms per call |
-| Deployment assumption | 3 sites, survive the loss of one, 25% headroom |
 
 Every benchmark request uses the p90 call shape. That is the hard case: the median call
 generates about 200 output tokens, not 1,000.
@@ -115,30 +111,30 @@ p95 E2E of 4.33 s with 2 users (25,000 input tokens). This run measured 3.97 s a
 same concurrency with slightly longer prompts, about 8% faster. The gap is small enough
 to treat Modal as a valid test bed; the newer SGLang version is the likely cause.
 
-## GPU sizing: H200, 1% ramp
+## GPU sizing: H200 per 1 QPS
 
 **Model:** Qwen3.8-27B (SGLang 1.0.0), BF16, MTP speculative decoding.
 
 **Method.** The same six inputs as the earlier sizing, with the benchmark and latency
 steps now measured instead of estimated:
 
-1. **Traffic:** peak user requests/s × ramp × trigger rate = 0.117 requests/s.
+1. **Traffic:** 0.117 user requests/s at peak.
 2. **Peak workload:** 0.702 LLM calls/s; 18,954 input and 702 output tokens/s.
 3. **GPU memory:** 56 GB of BF16 weights fit easily in 8 × 141 GB; the KV cache holds
    6.9 million tokens, far more than 1–2 concurrent 28,000-token requests need.
 4. **GPU benchmark:** measured on Modal, 8×H200 per replica (this report, layout L0).
 5. **Latency:** every LLM call under 4 s at p99. **Now measured** (previously "not done").
-6. **GPUs needed:** peak workload ÷ throughput per replica at the latency target, with
-   failover and buffer.
+6. **GPUs needed:** GPUs per 1 QPS of LLM calls = replicas needed for 1 call/s at the
+   latency target × 8 GPUs per replica.
 
 **Benchmark summary.** Input 27,000 tokens; output 1,000 tokens forced; users
 (concurrent requests) 1 and 2; 30 requests per level.
 
-| Layout | Users | p95 E2E per LLM call (request of 6 calls) | p99 E2E per LLM call | Throughput per copy | GPUs for 1 QPS of LLM calls | GPUs for the 1% ramp (≈ 2 QPS) |
-|---|---|---|---|---|---|---|
-| 8 GPUs per replica (TP 8), with spec decoding | **1** | 3.00 s (18.0 s) | **3.10 s** | 0.409 req/s | **24** (3 copies × 8 GPUs) | **48** |
-| 8 GPUs per replica (TP 8), with spec decoding | 2 | 3.97 s (23.8 s) | 4.21 s | 0.633 req/s | 16 (2 copies × 8 GPUs) | 32 |
-| Earlier benchmark, same layout (25,000 input tokens) | 2 | 4.33 s (26 s) | not reported | 0.550 req/s | 16 (2 copies × 8 GPUs) | 32 |
+| Layout | Users | p95 E2E per LLM call (request of 6 calls) | p99 E2E per LLM call | Throughput per copy | GPUs for 1 QPS of LLM calls |
+|---|---|---|---|---|---|
+| 8 GPUs per replica (TP 8), with spec decoding | **1** | 3.00 s (18.0 s) | **3.10 s** | 0.409 req/s | **24** (3 copies × 8 GPUs) |
+| 8 GPUs per replica (TP 8), with spec decoding | 2 | 3.97 s (23.8 s) | 4.21 s | 0.633 req/s | 16 (2 copies × 8 GPUs) |
+| Earlier benchmark, same layout (25,000 input tokens) | 2 | 4.33 s (26 s) | not reported | 0.550 req/s | 16 (2 copies × 8 GPUs) |
 
 Only the 1-user row keeps **every** call under 4 s at p99. The 2-user row stays under
 4 s at p95 but not at p99.
@@ -147,20 +143,6 @@ Only the 1-user row keeps **every** call under 4 s at p99. The 2-user row stays 
 p99 under 4 s, so 1 call/s needs 1 ÷ 0.409 = 2.44, rounded up to 3 replicas of 8 GPUs.
 This counts LLM calls. One user request per second (6 calls) would need 6 ÷ 0.409 = 14.7,
 rounded up to 15 replicas, or 120 H200s.
-
-**From 1 QPS to the 1% ramp** (3 sites, survive the loss of one, 25% buffer):
-
-```
-LLM calls/s per site with failover = 0.702 / 3 × 2 = 0.468
-with 25% buffer                    = 0.468 × 1.25  = 0.585 per site
-total across 3 sites               = 0.585 × 3     = 1.755 ≈ 2 QPS
-GPUs for the ramp                  = 2 × GPUs for 1 QPS = 2 × 24 = 48
-```
-
-The earlier sizing rounded the per-site load up to 0.5 first (giving 1.875 ≈ 2 QPS); both
-round to 2 QPS. Sizing per site with `tools/capacity.py` (0.585 ÷ 0.409, rounded up to 2
-replicas per site × 3 sites) also gives 48. At the relaxed 2-user target, it gives 24
-rather than 32, because it rounds per site instead of across all sites.
 
 **Measured vs the public-benchmark estimate.** The earlier estimate used public single-GPU
 figures for one call:
@@ -171,15 +153,14 @@ figures for one call:
 | Decode (1,000 tokens) | 5.8 s (173 tok/s) | about 1.8 s (1.5 ms per token, p50) |
 | Total per call | 9.1 s | 2.39 s (p50), 3.10 s (p99) |
 
-**Earlier estimates for the same ramp:**
+**Earlier estimates:**
 
-| Estimate | Basis | H200s for the 1% ramp |
+| Estimate | Basis | H200s per 1 QPS of LLM calls |
 |---|---|---|
-| Back-of-envelope | Public numbers, one call per GPU, no batching | 21 |
-| Earlier benchmark | p95 4.33 s per call, 2 users, spec decoding | 32 |
-| Earlier benchmark | p95 6.34 s per call, 2 users, no spec decoding | 64 |
-| **This run** | **p99 3.10 s per call, 1 user, spec decoding** | **48** |
-| This run | p95 3.97 s per call, 2 users, spec decoding | 32 |
+| Earlier benchmark | p95 6.34 s per call, 2 users, no spec decoding | 32 |
+| Earlier benchmark | p95 4.33 s per call, 2 users, spec decoding | 16 |
+| **This run** | **p99 3.10 s per call, 1 user, spec decoding** | **24** |
+| This run | p95 3.97 s per call, 2 users, spec decoding | 16 |
 
 **Against current production latency** (E2E p90 29 s, p99 40 s; TTFT p90 15.7 s, p99
 20 s): a 6-call request at this layout takes about 18.6 s if every call hits its p99, and
@@ -187,8 +168,8 @@ each call starts streaming after about 0.6 s.
 
 Under a strict p99 target, each replica can only take one request at a time, so the fleet
 is sized by latency rather than throughput. FP8 weights (layout L2) are the most likely
-way to allow two requests per replica under 4 s at p99, which would bring the ramp back
-to 32 GPUs.
+way to allow two requests per replica under 4 s at p99, which would bring it down to
+16 GPUs per 1 QPS.
 
 ## Issues and caveats
 
@@ -232,8 +213,8 @@ L2 and L3 would each cost about $6–10, including a one-time 31 GB FP8 download
 
 **Decisions for the reviewer**
 
-1. **Target percentile.** For the 1% ramp at BF16, p99 under 4 s means 48 H200s (24 per
-   1 QPS); p95 under 4 s means 32 (16 per 1 QPS).
+1. **Target percentile.** At BF16, p99 under 4 s means 24 H200s per 1 QPS of LLM calls;
+   p95 under 4 s means 16.
 2. **Whether to run L2 (FP8, TP 8).** It was held back by decision. It is the most likely
    way to keep p99 under 4 s with two requests per replica, which would halve the GPU
    count.
