@@ -14,29 +14,32 @@ and turning the results into **GPU capacity and cost estimates** for a productio
 
 Read this first; the sections after it describe the full method, most of which is still ahead.
 
-**Active track: Qwen3.8-27B on H200, run on Modal.** The question is which layout keeps every
-LLM call (27,000 input / 1,000 output tokens, the p90 shape) under **4 s end to end at p99**,
-and how many GPUs that takes. Full write-up: [reports/step1_progress_2026-12-05.md](reports/step1_progress_2026-12-05.md).
+**Active track: Qwen3.8-27B on H200, run on Modal.** The question is how many H200s keep every
+LLM call (27,000 input / 1,000 output tokens, the p90 shape) near **4 s end to end** at 1 QPS.
+The user accepts 4.x s; report latency as plain numbers, without pass/fail labels. Full write-up: [reports/step1_progress_2026-12-05.md](reports/step1_progress_2026-12-05.md).
 
 | Item | State |
 |------|-------|
 | Model | `Qwen/Qwen3.8-27B`, BF16 only (FP8 out of scope by decision); speculative decoding uses the model's built-in MTP head (SGLang `NEXTN`). No EAGLE-3 draft exists for this model. |
 | Serving stack | SGLang 1.0.0, image `lmsysorg/sglang:v1.0.0`, pinned in `configs/step1_latency.yaml` |
-| Step 1 (fastest single call per layout) | **L0 done:** BF16, TP 8, MTP → p99 **3.10 s** at 1 user (pass), 4.21 s at 2 users (fail) |
-| Sizing at that latency | **24 H200s per 1 QPS of LLM calls** at p99 < 4 s (16 at p95 < 4 s) |
-| Step 2 (Poisson arrivals at 1 QPS split over 2–4 replicas) | Running; config `configs/step2_rate.yaml`, judged at p90 and p99 |
-| Not run yet | L4a/b (MTP draft length, BF16); request-level replay |
-| Decisions made | Qwen3.8-27B (not 3.5); no FP8 layouts; no no-spec-decoding layout |
-| Decisions pending | p90 vs p99 as the 4 s target |
-| Confidence | Medium-low: per-call benchmark at fixed low concurrency, 30 requests per level, one run |
+| Step 1 (fastest single call, fixed concurrency) | **L0 done:** BF16, TP 8, MTP → E2E p99 **3.10 s** at 1 call at a time, 4.21 s at 2 |
+| Step 2 (Poisson arrivals on one server at its share of 1 QPS) | **Done:** E2E p50 / p90 / p95 / p99 = 2.88 / 4.23 / 4.99 / 6.39 s at 0.25 req/s; 3.04 / 4.84 / 5.17 / 6.94 s at 0.333; 3.46 / 6.73 / 8.07 / 9.43 s at 0.5 |
+| **Executive statement** | **24 H200s (3 servers) serve 1 QPS at ~3.0 s median, 4.8 s p90 per call; 32 H200s (4 servers) give 4.2 s p90, 5.0 s p95.** p99 stays above 6 s at both sizes. No failover or headroom included. |
+| Step 3 (fleet of N servers behind `bench/lb.py` at 1 QPS) | Built (`bench/modal_step3.py`, `configs/step3_fleet.yaml`); the first attempt was stopped because Modal placed only 1 of 3 8×H200 servers |
+| Not run yet | Step 3 fleet test; L4a/b (MTP draft length); request-level replay; 1-hour soak |
+| Decisions made | Qwen3.8-27B (not 3.5); BF16 only, no FP8; spec decoding always on; TP 8 only; 4.x s latency is acceptable |
+| Decisions pending | Which percentile (p90 / p95 / p99) sets the GPU count |
+| Confidence | Medium: random-arrival benchmark on one server, extrapolated to a fleet by even splitting; 200 requests per rate, one run |
 
 **Earlier track (paused):** RTX 4090 laptop plan in [PLAN_RTX4090.md](PLAN_RTX4090.md). The Qwen3-8B-FP8
 profile-M sweep finished concurrency 1 and 2, then the GPU faulted at concurrency 4 (not resolved).
 
 **How to work on the active track** (commands in §10):
-1. Change layouts or settings only in `configs/step1_latency.yaml`.
-2. Dry-run first (free): `python -m bench.step1 --layouts <ids>`.
-3. Run on Modal only with the user's go-ahead: each 8×H200 layout costs about $6–10 once weights are cached.
+1. Change layouts or settings only in the configs (`step1_latency.yaml`; `step2_rate.yaml` and
+   `step3_fleet.yaml` build on it with `base:`).
+2. Dry-run first (free): `python -m bench.step1 --config <config> --layouts <ids>`.
+3. Run on Modal only with the user's go-ahead. An 8×H200 server costs about $36/hour: a Step 1
+   layout about $6–10, Step 2 about $21, and Step 3 about $15 per server.
 4. Add results to a dated report in `reports/`; keep raw results in `results/` (gitignored).
 
 ---
@@ -236,7 +239,9 @@ Files marked `*` exist today; the rest are the target layout.
 
 ```
 configs/
-  step1_latency.yaml * # Step 1 test: model ids, layouts, client/server settings, 4 s pass rule, Modal settings
+  step1_latency.yaml * # Step 1 test: model ids, layouts, client/server settings, 4 s target, Modal settings
+  step2_rate.yaml    * # Step 2: Poisson arrivals at fixed rates on one server (base: step1_latency.yaml)
+  step3_fleet.yaml   * # Step 3: 1 QPS to N servers behind the load balancer, cap 5 in service
   models.yaml          # model id, revision, dtype, spec-decode options
   layouts.yaml         # TP/DP/EP sweeps per model
   workload.yaml        # traffic + token distributions (placeholders in git)
@@ -246,7 +251,9 @@ server/
 bench/
   run_serving.py     * # wraps `python -m sglang.benchmark.serving`, sweeps concurrency, writes JSONL + summary.csv
   step1.py           * # Step 1: validates the config, builds server/client commands, judges the SLO (dry run)
-  modal_step1.py     * # Step 1 on Modal: one H200 container per layout, client on the same machine
+  modal_step1.py     * # Steps 1 and 2 on Modal: one H200 container per layout, client on the same machine
+  modal_step3.py     * # Step 3 on Modal: N server containers via tunnels + a CPU driver (load balancer + client)
+  lb.py              * # least-loaded load balancer with a fleet-wide cap; reports Little's-law stats
   workflow_replay.py   # multi-call request-level load generator (chat-completions-compatible HTTP API)
   stress.py            # long soak / failover test
 tools/
@@ -268,7 +275,10 @@ Step 1 on Modal (active track; needs `modal` logged in):
 ./run_tests.sh                                   # unit tests, no GPU
 python -m bench.step1 --layouts L0 L4a           # free dry run: check config, print commands
 python -m bench.step1 --config configs/step2_rate.yaml --layouts R0   # Step 2 dry run
+python -m bench.step1 --config configs/step3_fleet.yaml --layouts F0  # Step 3 dry run
 modal run bench/modal_step1.py --layouts L0      # run one layout on 8×H200
+modal run bench/modal_step1.py --config configs/step2_rate.yaml --layouts R0   # Step 2
+modal run bench/modal_step3.py --replicas 3      # Step 3: 3 servers (24 H200s) at 1 QPS
 modal volume get qwen-bench-results <group>_<layout> results/   # fetch raw results
 ```
 
@@ -339,10 +349,10 @@ python -m sglang.bench_one_batch --model-path Qwen/<MODEL> --tp 8 \
 - [ ] Fill `configs/workload.yaml` (P50/P90/P99 calls, tokens, shared prefix length)
 - [ ] Fill `configs/slo.yaml` (per-call and request-level latency targets)
 - [x] Phase 0 environment pinned; manifest writer works (SGLang 1.0.0 image on Modal)
-- [ ] Phase 1 fixed-shape baselines for each model × layout — in progress: Qwen3.8-27B L0 done; Step 2 running; FP8 layouts dropped
+- [ ] Phase 1 fixed-shape baselines for each model × layout — in progress: Qwen3.8-27B L0 and Step 2 done; Step 3 fleet test pending Modal capacity; FP8 layouts dropped
 - [ ] Phase 2 saturation curves; operating points chosen
 - [ ] Phase 3 request-level replay at 0.5×–4× target load
 - [ ] Phase 4 optimization matrix (spec decode, FP8, chunked prefill, MoE options)
 - [ ] Phase 5 quality parity passed for chosen configs
 - [ ] Phase 6 stress + failover test at peak
-- [ ] Capacity + cost tables generated; confidence levels assigned; report written — progress report for L0 in `reports/`
+- [ ] Capacity + cost tables generated; confidence levels assigned; report written — progress report with executive statement in `reports/`
