@@ -233,10 +233,9 @@ def _git_sha() -> str | None:
 
 
 def format_result(result: dict) -> str:
-    """Plain-text verdict: SLO checks, latency, and the Little's law numbers."""
+    """Plain-text numbers: load, latency, and the Little's law quantities."""
     verdict, row, lb = result["verdict"], result.get("row") or {}, result["lb_stats"]
     little, waits = lb["littles_law"], lb["queue_wait_s"]
-    mark = {True: "PASS", False: "FAIL", None: "NO DATA"}
 
     def s(key):
         value = row.get(key)
@@ -248,11 +247,10 @@ def format_result(result: dict) -> str:
     lines = [
         f"Fleet: {result['replicas']} replicas x {result['layout']['tp']} {result['gpu']} = {result['gpus']} GPUs, "
         f"cap {lb['max_inflight']} in service",
-        f"Verdict: {mark[verdict['passed']]}  ({', '.join(f'{k} {mark[v]}' for k, v in verdict['checks'].items())})",
         f"Load: target {verdict['target_rate']:g} req/s, achieved {num(verdict['achieved_rate'], '.3f')} req/s, "
         f"{verdict['completed']}/{verdict['prompts']} completed",
         f"E2E: p50 {s('median_e2e_latency_ms')}  p90 {s('p90_e2e_latency_ms')}  "
-        f"p95 {s('p95_e2e_latency_ms')}  p99 {s('p99_e2e_latency_ms')}  (limit {verdict['limit_ms'] / 1000:g} s)",
+        f"p95 {s('p95_e2e_latency_ms')}  p99 {s('p99_e2e_latency_ms')}",
         f"TTFT: p50 {s('median_ttft_ms')}  p99 {s('p99_ttft_ms')}",
         f"Little's law: lambda {num(little['arrival_rate_per_s'], '.3f')}/s x W {num(little['mean_time_in_system_s'], '.2f')} s"
         f" = {num(little['lambda_x_w'], '.2f')}; measured L {num(little['measured_mean_in_system'], '.2f')}"
