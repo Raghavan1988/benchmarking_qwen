@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Step 1 of the H200 plan: the fastest single call each server layout can deliver.
+"""Helpers for the H200 latency tests (Step 1 and Step 2), with no Modal dependency.
 
-Plain helpers with no Modal dependency, so they can be unit-tested and dry-run for free:
-load configs/step1_latency.yaml, expand a layout, build the SGLang server and client
-commands, and judge the measured latency against the SLO. bench/modal_step1.py uses
-them to run the layouts on Modal.
+Step 1 (configs/step1_latency.yaml) finds the fastest single call each layout delivers,
+at fixed concurrency. Step 2 (configs/step2_rate.yaml) sends Poisson arrivals at fixed
+request rates to one replica, like real traffic. Step 3 (configs/step3_fleet.yaml) sends a
+sustained 1 QPS to a fleet of replicas behind a load balancer (bench/modal_step3.py). These helpers load a config, expand a layout, build the
+SGLang server and client commands, and judge the measured latency against the SLO; they
+can be unit-tested and dry-run for free. bench/modal_step1.py runs either step on Modal.
 
 Dry run (checks the config and prints the commands; starts nothing):
   python -m bench.step1 --layouts L0 L2
+  python -m bench.step1 --config configs/step2_rate.yaml --layouts R0
 """
 import argparse
 import csv
@@ -30,9 +33,30 @@ PLACEHOLDER = re.compile(r"^<.*>$")
 ACCEPT_LEN = re.compile(r"accept len: ([0-9.]+)")  # SGLang decode-log field for spec decoding
 
 
+def _merge(base: dict, override: dict) -> dict:
+    """Recursive dict merge; `layouts` is replaced whole, never merged."""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict) and key != "layouts":
+            merged[key] = _merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
 def load_config(path=DEFAULT_CONFIG) -> dict:
+    """Load a config. A `base:` key names another config (same folder) to build on."""
+    path = pathlib.Path(path)
     with open(path) as f:
-        return yaml.safe_load(f)
+        cfg = yaml.safe_load(f)
+    base = cfg.pop("base", None)
+    return _merge(load_config(path.parent / base), cfg) if base else cfg
+
+
+def slo_percentiles(slo: dict) -> list[str]:
+    """slo.percentile may be one percentile ("p99") or a list (["p90", "p99"])."""
+    value = slo["percentile"]
+    return [value] if isinstance(value, str) else list(value)
 
 
 def is_placeholder(value) -> bool:
@@ -51,6 +75,9 @@ def expand_layout(cfg: dict, layout_id: str) -> dict:
         "weights": raw["weights"],
         "spec": raw.get("spec", "none"),
         "concurrency": list(raw.get("concurrency", cfg["client"]["concurrency"])),
+        "request_rates": [float(r) for r in raw.get("request_rates", [])],  # set = Poisson mode
+        "replicas": int(raw.get("replicas", 1)),     # Step 3: replicas behind the load balancer
+        "max_inflight": raw.get("max_inflight"),     # Step 3: fleet-wide cap on requests in service
         "extra_args": [str(a) for a in raw.get("extra_args", [])],
         "note": raw.get("note", ""),
     }
@@ -74,15 +101,15 @@ def quantize_at_load(cfg: dict, layout: dict) -> bool:
 def validate(cfg: dict, layout_ids: list[str]) -> list[str]:
     """Return every problem that would stop these layouts from running (empty = ready).
 
-    Only checks what the selected layouts need, so e.g. L4c (MTP heads, no draft model)
-    can run before the EAGLE-3 draft path is known.
+    Only checks what the selected layouts need, so e.g. an MTP layout (no draft model)
+    can run before an EAGLE-3 draft path is known.
     """
     errors = []
     if not layout_ids:
         errors.append("no layouts selected")
     slo = cfg["slo"]
-    if slo["percentile"] not in PERCENTILES:
-        errors.append(f"slo.percentile must be one of {', '.join(PERCENTILES)}")
+    if not slo_percentiles(slo) or any(p not in PERCENTILES for p in slo_percentiles(slo)):
+        errors.append(f"slo.percentile must be one or a list of {', '.join(PERCENTILES)}")
 
     for layout_id in layout_ids:
         try:
@@ -97,7 +124,16 @@ def validate(cfg: dict, layout_ids: list[str]) -> list[str]:
             errors.append(f"{layout_id}: weights must be one of {', '.join(WEIGHTS)}")
         if layout["spec"] not in SPEC_ALGORITHMS:
             errors.append(f"{layout_id}: spec must be one of {', '.join(SPEC_ALGORITHMS)}")
-        if not layout["concurrency"] or any(int(c) < 1 for c in layout["concurrency"]):
+        if layout["replicas"] < 1:
+            errors.append(f"{layout_id}: replicas must be at least 1")
+        if layout["max_inflight"] is not None and int(layout["max_inflight"]) < 1:
+            errors.append(f"{layout_id}: max_inflight must be a positive integer")
+        if layout["request_rates"]:
+            if any(r <= 0 for r in layout["request_rates"]):
+                errors.append(f"{layout_id}: request_rates must be positive (requests/s)")
+            if slo.get("at_concurrency") is not None:
+                errors.append(f"{layout_id}: request-rate layouts need slo.at_concurrency: null")
+        elif not layout["concurrency"] or any(int(c) < 1 for c in layout["concurrency"]):
             errors.append(f"{layout_id}: concurrency must be a list of positive integers")
 
         path = model_path(cfg, layout)
@@ -112,8 +148,13 @@ def validate(cfg: dict, layout_ids: list[str]) -> list[str]:
     return errors
 
 
-def build_server_cmd(cfg: dict, layout: dict, port: int, python: str = "python3") -> list[str]:
-    """SGLang launch_server command for one layout. Everything except the layout is shared."""
+def build_server_cmd(cfg: dict, layout: dict, port: int, python: str = "python3",
+                     host: str = "127.0.0.1") -> list[str]:
+    """SGLang launch_server command for one layout. Everything except the layout is shared.
+
+    host: 127.0.0.1 when the client runs on the same machine; 0.0.0.0 when it reaches the
+    server through a tunnel (Step 3 replicas).
+    """
     server = cfg["server"]
     cmd = [python, "-m", "sglang.launch_server",
            "--model-path", model_path(cfg, layout),
@@ -122,7 +163,7 @@ def build_server_cmd(cfg: dict, layout: dict, port: int, python: str = "python3"
            "--mem-fraction-static", str(server["mem_fraction_static"]),
            "--chunked-prefill-size", str(server["chunked_prefill_size"]),
            "--enable-metrics",
-           "--host", "127.0.0.1", "--port", str(port)]
+           "--host", host, "--port", str(port)]
     if server.get("disable_radix_cache"):
         cmd.append("--disable-radix-cache")
     if quantize_at_load(cfg, layout):
@@ -143,11 +184,15 @@ def build_server_cmd(cfg: dict, layout: dict, port: int, python: str = "python3"
 
 def build_client_cmd(cfg: dict, layout: dict, port: int, run_id: str, python: str = "python3",
                      script="bench/run_serving.py") -> list[str]:
-    """bench/run_serving.py command that sweeps this layout's concurrency levels."""
+    """bench/run_serving.py command that sweeps this layout's request rates or concurrency levels."""
     client = cfg["client"]
+    if layout["request_rates"]:
+        levels = ["--request-rates", *[f"{r:g}" for r in layout["request_rates"]]]
+    else:
+        levels = ["--concurrency", *[str(c) for c in layout["concurrency"]]]
     return [python, str(script),
             "--profile", client["profile"],
-            "--concurrency", *[str(c) for c in layout["concurrency"]],
+            *levels,
             "--prompts-per-level", str(client["prompts"]),
             "--port", str(port),
             "--tag", layout["id"],
@@ -170,30 +215,83 @@ def read_summary(path) -> list[dict]:
     with open(path, newline="") as f:
         for raw in csv.DictReader(f):
             row = {k: (float(v) if v not in ("", None) else None) for k, v in raw.items()}
-            row["concurrency"] = int(row["concurrency"])
+            if row.get("concurrency") is not None:
+                row["concurrency"] = int(row["concurrency"])
+            row.setdefault("request_rate", None)
             rows.append(row)
     return rows
 
 
-def judge(rows: list[dict], slo: dict) -> dict:
-    """Pass if the SLO percentile of E2E latency is under the limit at the SLO concurrency.
+def level_label(row: dict) -> str:
+    """'c=2' for a concurrency level, 'r=0.333' for a request rate."""
+    if row.get("request_rate") is not None:
+        return f"r={row['request_rate']:.3g}"
+    return f"c={row.get('concurrency')}"
 
-    passed is None when that concurrency level has no result (e.g. the run failed).
+
+def judge(rows: list[dict], slo: dict) -> dict:
+    """Check E2E latency against the limit at every SLO percentile.
+
+    Judged rows: the one at slo.at_concurrency, or every row when at_concurrency is null
+    (request-rate tests). passed is True when every check passes, False when any fails,
+    and None when there is nothing to check (e.g. the run failed).
     """
-    metric = f"{slo['percentile']}_e2e_latency_ms"
-    row = next((r for r in rows if r["concurrency"] == slo["at_concurrency"]), None)
-    value = row.get(metric) if row else None
-    passed = None if value is None else value < slo["e2e_ms"]
-    return {"passed": passed, "metric": metric, "value_ms": value,
-            "limit_ms": slo["e2e_ms"], "at_concurrency": slo["at_concurrency"]}
+    at = slo.get("at_concurrency")
+    checks = []
+    for row in rows:
+        if at is not None and row.get("concurrency") != at:
+            continue
+        results = {}
+        for p in slo_percentiles(slo):
+            value = row.get(f"{p}_e2e_latency_ms")
+            results[p] = None if value is None else value < slo["e2e_ms"]
+        checks.append({"level": level_label(row), "results": results})
+
+    outcomes = [ok for check in checks for ok in check["results"].values()]
+    if False in outcomes:
+        passed = False
+    elif outcomes and None not in outcomes:
+        passed = True
+    else:
+        passed = None
+    return {"passed": passed, "percentiles": slo_percentiles(slo), "limit_ms": slo["e2e_ms"],
+            "at_concurrency": at, "checks": checks}
+
+
+def judge_fleet(row: dict | None, slo: dict, target_rate: float, prompts: int,
+                min_rate_fraction: float = 0.95) -> dict:
+    """Step 3 verdict: the fleet supports the load if all of these hold.
+
+    - every request completed (no errors or timeouts);
+    - achieved throughput is at least min_rate_fraction of the target rate, so the fleet
+      kept up instead of falling behind;
+    - E2E latency at every SLO percentile is under the limit.
+    """
+    if row is None:
+        return {"passed": None, "checks": {}}
+    completed = row.get("completed")
+    throughput = row.get("request_throughput")
+    checks = {
+        "all_completed": None if completed is None else int(completed) >= prompts,
+        "kept_up": None if throughput is None else throughput >= min_rate_fraction * target_rate,
+    }
+    for p in slo_percentiles(slo):
+        value = row.get(f"{p}_e2e_latency_ms")
+        checks[f"{p}_under_limit"] = None if value is None else value < slo["e2e_ms"]
+    outcomes = list(checks.values())
+    passed = False if False in outcomes else (True if None not in outcomes else None)
+    return {"passed": passed, "checks": checks, "target_rate": target_rate,
+            "achieved_rate": throughput, "completed": completed, "prompts": prompts,
+            "limit_ms": slo["e2e_ms"]}
 
 
 def format_table(results: list[dict]) -> str:
-    """One line per layout x concurrency level, with the verdict on the SLO row."""
-    header = (f"{'layout':<6} {'tp':>2} {'wts':<4} {'spec':<6} {'conc':>4} "
+    """One line per layout x load level, with the SLO verdict on each judged row."""
+    header = (f"{'layout':<6} {'tp':>2} {'wts':<4} {'spec':<6} {'level':>7} "
               f"{'TTFT p50':>8} {'TTFT p99':>8} {'ITL p50':>7} {'ITL p99':>7} "
               f"{'E2E p50':>7} {'E2E p90':>7} {'E2E p95':>7} {'E2E p99':>7} {'accept':>6}  verdict")
     lines = [header, "-" * len(header)]
+    labels = {True: "PASS", False: "FAIL", None: "NO DATA"}
 
     def ms(row, key, digits=0):
         value = row.get(key)
@@ -206,14 +304,16 @@ def format_table(results: list[dict]) -> str:
             lines.append(f"{prefix} ERROR: {result['error']}")
             continue
         verdict = result["verdict"]
+        checks = {c["level"]: c["results"] for c in verdict["checks"]}
         accept = "-" if result.get("accept_len") is None else f"{result['accept_len']:.2f}"
         for row in result["rows"]:
+            level = level_label(row)
             note = ""
-            if row["concurrency"] == verdict["at_concurrency"]:
-                label = {True: "PASS", False: "FAIL", None: "NO DATA"}[verdict["passed"]]
-                note = f"{label} ({verdict['metric'].split('_')[0]} < {verdict['limit_ms']:,} ms)"
+            if level in checks:
+                note = " ".join(f"{p} {labels[ok]}" for p, ok in checks[level].items())
+                note += f" (< {verdict['limit_ms']:,} ms)"
             lines.append(
-                f"{prefix} {row['concurrency']:>4} "
+                f"{prefix} {level:>7} "
                 f"{ms(row, 'median_ttft_ms'):>8} {ms(row, 'p99_ttft_ms'):>8} "
                 f"{ms(row, 'median_itl_ms', 1):>7} {ms(row, 'p99_itl_ms', 1):>7} "
                 f"{ms(row, 'median_e2e_latency_ms'):>7} {ms(row, 'p90_e2e_latency_ms'):>7} "
@@ -224,7 +324,7 @@ def format_table(results: list[dict]) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Dry run: check the Step 1 config and print the commands.")
+    ap = argparse.ArgumentParser(description="Dry run: check a test config and print the commands.")
     ap.add_argument("--config", default=DEFAULT_CONFIG)
     ap.add_argument("--layouts", nargs="+", required=True, help="layout ids, e.g. L0 L2")
     args = ap.parse_args()
