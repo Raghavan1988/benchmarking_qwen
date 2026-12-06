@@ -28,7 +28,8 @@ SUMMARY_KEYS = [
     "request_throughput", "input_throughput", "output_throughput",
     "mean_ttft_ms", "median_ttft_ms", "p99_ttft_ms",
     "mean_itl_ms", "median_itl_ms", "p95_itl_ms", "p99_itl_ms",
-    "mean_e2e_latency_ms", "median_e2e_latency_ms", "p90_e2e_latency_ms", "p99_e2e_latency_ms",
+    "mean_e2e_latency_ms", "median_e2e_latency_ms", "p90_e2e_latency_ms", "p95_e2e_latency_ms",
+    "p99_e2e_latency_ms",
     "completed", "duration",
 ]
 
@@ -78,12 +79,14 @@ def main():
     ap.add_argument("--port", type=int, default=30010)
     ap.add_argument("--tag", default="B0", help="config id, e.g. B0, B1, S1")
     ap.add_argument("--model", default="Qwen/Qwen3-8B-FP8")
+    ap.add_argument("--run-id", default=None,
+                    help="results folder name (default: <timestamp>_<tag>_<profile>)")
     args = ap.parse_args()
 
     in_len, out_len = PROFILES[args.profile]
-    run_id = f"{dt.datetime.now():%Y%m%d-%H%M%S}_{args.tag}_{args.profile}"
+    run_id = args.run_id or f"{dt.datetime.now():%Y%m%d-%H%M%S}_{args.tag}_{args.profile}"
     out = ROOT / "results" / run_id
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)  # a runner may already have put server.log here
 
     manifest = {
         "run_id": run_id, "git_sha": git_sha(), "tag": args.tag, "model": args.model,
