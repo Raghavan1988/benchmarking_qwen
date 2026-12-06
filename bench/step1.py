@@ -286,12 +286,11 @@ def judge_fleet(row: dict | None, slo: dict, target_rate: float, prompts: int,
 
 
 def format_table(results: list[dict]) -> str:
-    """One line per layout x load level, with the SLO verdict on each judged row."""
+    """One line per layout x load level: latency numbers only (milliseconds)."""
     header = (f"{'layout':<6} {'tp':>2} {'wts':<4} {'spec':<6} {'level':>7} "
               f"{'TTFT p50':>8} {'TTFT p99':>8} {'ITL p50':>7} {'ITL p99':>7} "
-              f"{'E2E p50':>7} {'E2E p90':>7} {'E2E p95':>7} {'E2E p99':>7} {'accept':>6}  verdict")
+              f"{'E2E p50':>7} {'E2E p90':>7} {'E2E p95':>7} {'E2E p99':>7} {'accept':>6}")
     lines = [header, "-" * len(header)]
-    labels = {True: "PASS", False: "FAIL", None: "NO DATA"}
 
     def ms(row, key, digits=0):
         value = row.get(key)
@@ -303,21 +302,14 @@ def format_table(results: list[dict]) -> str:
         if result.get("error"):
             lines.append(f"{prefix} ERROR: {result['error']}")
             continue
-        verdict = result["verdict"]
-        checks = {c["level"]: c["results"] for c in verdict["checks"]}
         accept = "-" if result.get("accept_len") is None else f"{result['accept_len']:.2f}"
         for row in result["rows"]:
-            level = level_label(row)
-            note = ""
-            if level in checks:
-                note = " ".join(f"{p} {labels[ok]}" for p, ok in checks[level].items())
-                note += f" (< {verdict['limit_ms']:,} ms)"
             lines.append(
-                f"{prefix} {level:>7} "
+                f"{prefix} {level_label(row):>7} "
                 f"{ms(row, 'median_ttft_ms'):>8} {ms(row, 'p99_ttft_ms'):>8} "
                 f"{ms(row, 'median_itl_ms', 1):>7} {ms(row, 'p99_itl_ms', 1):>7} "
                 f"{ms(row, 'median_e2e_latency_ms'):>7} {ms(row, 'p90_e2e_latency_ms'):>7} "
-                f"{ms(row, 'p95_e2e_latency_ms'):>7} {ms(row, 'p99_e2e_latency_ms'):>7} {accept:>6}  {note}")
+                f"{ms(row, 'p95_e2e_latency_ms'):>7} {ms(row, 'p99_e2e_latency_ms'):>7} {accept:>6}")
         if not result["rows"]:
             lines.append(f"{prefix} no results (client exit code {result.get('client_returncode')})")
     return "\n".join(lines)
