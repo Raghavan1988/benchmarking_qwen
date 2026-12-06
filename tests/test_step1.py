@@ -23,9 +23,8 @@ def cfg(shipped):
 
 def test_shipped_config_has_the_planned_h200_layouts(shipped):
     assert shipped["gpu"] == "H200"
-    assert {"L0", "L2", "L3"} <= set(shipped["layouts"])
-    assert {lid: step1.expand_layout(shipped, lid)["tp"] for lid in ("L0", "L2", "L3")} == \
-        {"L0": 8, "L2": 8, "L3": 4}
+    assert set(shipped["layouts"]) == {"L0", "L4a", "L4b"}
+    assert all(step1.expand_layout(shipped, lid)["tp"] == 8 for lid in shipped["layouts"])
     assert shipped["slo"] == {"e2e_ms": 4000, "percentile": "p99", "at_concurrency": 1}
 
 
@@ -41,9 +40,9 @@ def test_placeholder_model_id_blocks_the_run(cfg):
 
 def test_draft_path_only_required_by_eagle3_layouts(cfg):
     assert cfg["speculative"]["eagle3_draft"] is None
-    assert step1.validate(cfg, ["L2"]) == []        # NEXTN uses the model's own MTP head
-    cfg["layouts"]["L2"]["spec"] = "eagle3"
-    assert any("eagle3_draft" in e for e in step1.validate(cfg, ["L2"]))
+    assert step1.validate(cfg, ["L0"]) == []        # NEXTN uses the model's own MTP head
+    cfg["layouts"]["L0"]["spec"] = "eagle3"
+    assert any("eagle3_draft" in e for e in step1.validate(cfg, ["L0"]))
 
 
 def test_unknown_layout_and_empty_selection_are_errors(cfg):
@@ -52,13 +51,13 @@ def test_unknown_layout_and_empty_selection_are_errors(cfg):
 
 
 def test_topk1_needs_draft_tokens_equal_steps_plus_one(cfg):
-    cfg["layouts"]["L2"]["num_steps"] = 4  # num_draft_tokens stays at the default 4
-    assert any("num_steps + 1" in e for e in step1.validate(cfg, ["L2"]))
+    cfg["layouts"]["L0"]["num_steps"] = 4  # num_draft_tokens stays at the default 4
+    assert any("num_steps + 1" in e for e in step1.validate(cfg, ["L0"]))
 
 
 def test_layout_defaults_and_overrides(cfg):
-    l2 = step1.expand_layout(cfg, "L2")
-    assert (l2["num_steps"], l2["num_draft_tokens"], l2["concurrency"]) == (3, 4, [1])
+    l4a = step1.expand_layout(cfg, "L4a")
+    assert (l4a["num_steps"], l4a["num_draft_tokens"], l4a["concurrency"]) == (2, 3, [1])
     l4b = step1.expand_layout(cfg, "L4b")
     assert (l4b["num_steps"], l4b["num_draft_tokens"]) == (5, 6)
     assert step1.expand_layout(cfg, "L0")["concurrency"] == [1, 2]
@@ -80,16 +79,23 @@ def test_server_cmd_without_spec_decoding(cfg):
     assert "--speculative-algorithm" not in cmd
 
 
-def test_fp8_quantizes_at_load_without_an_fp8_checkpoint(cfg):
+def test_shipped_layouts_are_all_bf16(shipped):  # FP8 is out of scope by decision
+    assert all(step1.expand_layout(shipped, lid)["weights"] == "bf16" for lid in shipped["layouts"])
+
+
+def test_fp8_quantizes_at_load_without_an_fp8_checkpoint(cfg):  # still supported, not planned
     cfg["models"]["fp8"] = None
-    cmd = step1.build_server_cmd(cfg, step1.expand_layout(cfg, "L3"), 30000)
+    cfg["layouts"]["X"] = {"tp": 4, "weights": "fp8", "spec": "nextn"}
+    cmd = step1.build_server_cmd(cfg, step1.expand_layout(cfg, "X"), 30000)
     assert flag(cmd, "--model-path") == "Qwen/Qwen3.8-27B"
     assert flag(cmd, "--quantization") == "fp8"
     assert flag(cmd, "--tp") == "4"
 
 
 def test_fp8_checkpoint_is_used_when_configured(cfg):
-    cmd = step1.build_server_cmd(cfg, step1.expand_layout(cfg, "L2"), 30000)
+    cfg["models"]["fp8"] = "Qwen/Qwen3.8-27B-FP8"
+    cfg["layouts"]["X"] = {"tp": 8, "weights": "fp8", "spec": "nextn"}
+    cmd = step1.build_server_cmd(cfg, step1.expand_layout(cfg, "X"), 30000)
     assert flag(cmd, "--model-path") == "Qwen/Qwen3.8-27B-FP8"
     assert "--quantization" not in cmd
 
@@ -104,8 +110,8 @@ def test_nextn_flags(cfg):
 
 def test_eagle3_flags(cfg):  # supported, though no EAGLE-3 draft exists for this model
     cfg["speculative"]["eagle3_draft"] = "org/draft"
-    cfg["layouts"]["L2"]["spec"] = "eagle3"
-    eagle = step1.build_server_cmd(cfg, step1.expand_layout(cfg, "L2"), 30000)
+    cfg["layouts"]["L0"]["spec"] = "eagle3"
+    eagle = step1.build_server_cmd(cfg, step1.expand_layout(cfg, "L0"), 30000)
     assert flag(eagle, "--speculative-algorithm") == "EAGLE3"
     assert flag(eagle, "--speculative-draft-model-path") == "org/draft"
 
@@ -142,7 +148,17 @@ def test_judge_is_strictly_under_the_limit(p99, passed):
     rows = [{"concurrency": 1, "p99_e2e_latency_ms": p99}, {"concurrency": 2, "p99_e2e_latency_ms": 1.0}]
     verdict = step1.judge(rows, SLO)
     assert verdict["passed"] is passed
-    assert verdict["value_ms"] == p99
+    assert verdict["checks"] == [{"level": "c=1", "results": {"p99": passed}}]  # only the SLO concurrency
+
+
+def test_judge_every_rate_at_several_percentiles():
+    slo = {"e2e_ms": 4000, "percentile": ["p90", "p99"], "at_concurrency": None}
+    rows = [{"concurrency": None, "request_rate": 0.25, "p90_e2e_latency_ms": 3000.0, "p99_e2e_latency_ms": 3500.0},
+            {"concurrency": None, "request_rate": 0.5, "p90_e2e_latency_ms": 3900.0, "p99_e2e_latency_ms": 5200.0}]
+    verdict = step1.judge(rows, slo)
+    assert verdict["checks"] == [{"level": "r=0.25", "results": {"p90": True, "p99": True}},
+                                 {"level": "r=0.5", "results": {"p90": True, "p99": False}}]
+    assert verdict["passed"] is False
 
 
 def test_judge_without_data():
@@ -154,12 +170,115 @@ def test_read_summary_and_table(tmp_path, cfg):
     path = tmp_path / "summary.csv"
     path.write_text("concurrency,median_ttft_ms,p99_e2e_latency_ms,completed\n1,812.5,3900.2,30\n2,,4100,30\n")
     rows = step1.read_summary(path)
-    assert rows[0] == {"concurrency": 1, "median_ttft_ms": 812.5, "p99_e2e_latency_ms": 3900.2, "completed": 30.0}
+    assert rows[0] == {"concurrency": 1, "request_rate": None, "median_ttft_ms": 812.5,
+                       "p99_e2e_latency_ms": 3900.2, "completed": 30.0}
     assert rows[1]["median_ttft_ms"] is None
 
     ok = {"layout": step1.expand_layout(cfg, "L0"), "rows": rows, "accept_len": 2.8,
           "verdict": step1.judge(rows, SLO)}
-    failed = {"layout": step1.expand_layout(cfg, "L3"), "error": "RuntimeError: server exited"}
+    failed = {"layout": step1.expand_layout(cfg, "L4a"), "error": "RuntimeError: server exited"}
     table = step1.format_table([ok, failed])
-    assert "PASS (p99 < 4,000 ms)" in table
+    assert "p99 PASS (< 4,000 ms)" in table
     assert "ERROR: RuntimeError: server exited" in table
+
+
+@pytest.fixture(scope="module")
+def step2():
+    return step1.load_config(step1.ROOT / "configs" / "step2_rate.yaml")
+
+
+def test_step2_builds_on_step1(step2, shipped):
+    assert step2["models"] == shipped["models"]          # inherited
+    assert step2["modal"] == shipped["modal"]
+    assert step2["client"]["profile"] == "L"             # inherited inside a merged section
+    assert step2["client"]["prompts"] == 200             # overridden
+    assert set(step2["layouts"]) == {"R0"}               # layouts replaced, not merged
+    assert step2["slo"] == {"e2e_ms": 4000, "percentile": ["p90", "p99"], "at_concurrency": None}
+    assert step1.validate(step2, ["R0"]) == []
+
+
+def test_step2_layout_matches_l0_and_sends_poisson_rates(step2, shipped):
+    r0, l0 = step1.expand_layout(step2, "R0"), step1.expand_layout(shipped, "L0")
+    assert step1.build_server_cmd(step2, r0, 30000) == step1.build_server_cmd(shipped, l0, 30000)
+    cmd = step1.build_client_cmd(step2, r0, 30000, "grp_R0")
+    assert cmd[cmd.index("--request-rates") + 1:cmd.index("--prompts-per-level")] == ["0.25", "0.333", "0.5"]
+    assert "--concurrency" not in cmd
+    assert flag(cmd, "--prompts-per-level") == "200"
+
+
+def test_rate_layouts_need_every_level_judged(step2):
+    step2 = copy.deepcopy(step2)
+    step2["slo"]["at_concurrency"] = 1
+    assert any("at_concurrency: null" in e for e in step1.validate(step2, ["R0"]))
+
+
+def test_bad_percentile_and_rate_are_errors(step2):
+    step2 = copy.deepcopy(step2)
+    step2["slo"]["percentile"] = ["p90", "p50"]
+    step2["layouts"]["R0"]["request_rates"] = [0.25, 0]
+    errors = step1.validate(step2, ["R0"])
+    assert any("slo.percentile" in e for e in errors)
+    assert any("request_rates must be positive" in e for e in errors)
+
+
+def test_table_shows_rates(step2, tmp_path):
+    path = tmp_path / "summary.csv"
+    path.write_text("concurrency,request_rate,p90_e2e_latency_ms,p99_e2e_latency_ms\n,0.333,3500,4500\n")
+    rows = step1.read_summary(path)
+    assert rows[0]["concurrency"] is None and rows[0]["request_rate"] == 0.333
+    result = {"layout": step1.expand_layout(step2, "R0"), "rows": rows, "accept_len": None,
+              "verdict": step1.judge(rows, step2["slo"])}
+    assert "r=0.333" in step1.format_table([result])
+    assert "p90 PASS p99 FAIL (< 4,000 ms)" in step1.format_table([result])
+
+
+# --- Step 3: fleet test ---------------------------------------------------------------
+
+def test_step3_config_builds_on_step1():
+    cfg = step1.load_config("configs/step3_fleet.yaml")
+    assert step1.validate(cfg, ["F0"]) == []
+    layout = step1.expand_layout(cfg, "F0")
+    assert (layout["tp"], layout["spec"], layout["weights"]) == (8, "nextn", "bf16")
+    assert layout["request_rates"] == [1.0]
+    assert layout["max_inflight"] == 5
+    assert layout["replicas"] >= 1
+    assert cfg["models"]["bf16"] == "Qwen/Qwen3.8-27B"
+    assert step1.slo_percentiles(cfg["slo"]) == ["p90", "p99"]
+    assert set(cfg["layouts"]) == {"F0"}
+
+
+def test_bad_replicas_or_cap_is_rejected(cfg):
+    cfg["slo"]["at_concurrency"] = None
+    cfg["layouts"]["X"] = {"tp": 8, "weights": "bf16", "spec": "nextn", "request_rates": [1.0],
+                           "replicas": 0, "max_inflight": 0}
+    errors = step1.validate(cfg, ["X"])
+    assert any("replicas" in e for e in errors)
+    assert any("max_inflight" in e for e in errors)
+
+
+def _fleet_row(**over):
+    row = {"completed": 900, "request_throughput": 0.98,
+           "p90_e2e_latency_ms": 3200.0, "p99_e2e_latency_ms": 3900.0}
+    row.update(over)
+    return row
+
+
+def test_judge_fleet_passes_when_all_checks_hold():
+    slo = {"e2e_ms": 4000, "percentile": ["p90", "p99"]}
+    verdict = step1.judge_fleet(_fleet_row(), slo, target_rate=1.0, prompts=900)
+    assert verdict["passed"] is True
+    assert all(verdict["checks"].values())
+
+
+def test_judge_fleet_fails_on_tail_falling_behind_or_dropped_requests():
+    slo = {"e2e_ms": 4000, "percentile": ["p90", "p99"]}
+    assert step1.judge_fleet(_fleet_row(p99_e2e_latency_ms=4100.0), slo, 1.0, 900)["checks"]["p99_under_limit"] is False
+    assert step1.judge_fleet(_fleet_row(request_throughput=0.9), slo, 1.0, 900)["passed"] is False
+    assert step1.judge_fleet(_fleet_row(completed=899), slo, 1.0, 900)["passed"] is False
+    assert step1.judge_fleet(None, slo, 1.0, 900)["passed"] is None
+
+
+def test_server_host_defaults_to_localhost_and_can_open_for_tunnel(shipped):
+    layout = step1.expand_layout(shipped, "L0")
+    assert flag(step1.build_server_cmd(shipped, layout, 30000), "--host") == "127.0.0.1"
+    assert flag(step1.build_server_cmd(shipped, layout, 30000, host="0.0.0.0"), "--host") == "0.0.0.0"
