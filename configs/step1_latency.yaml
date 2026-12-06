@@ -1,0 +1,95 @@
+# Step 1: the fastest single call each H200 layout can deliver (concurrency 1).
+#
+# Question: which server layouts can serve one p90-shaped call (27K tokens in, 1K out)
+# in under 4 s end to end? Layouts that fail here will only get slower under load,
+# so they are dropped before the load sweeps of Step 2.
+#
+# The runner checks this file before renting any GPU, and refuses to start while a
+# value a selected layout needs is missing or still a <...> placeholder.
+#
+#   python -m bench.step1 --layouts L0 L2        # free dry run: check this file, print commands
+#   modal run bench/modal_step1.py --layouts L0   # run on Modal
+
+gpu: H200
+
+models:
+  bf16: Qwen/Qwen3.8-27B       # BF16 checkpoint, ~56 GB, not gated
+  # FP8 checkpoint id. null = load the BF16 checkpoint and quantize it to FP8 at
+  # startup (--quantization fp8). A pre-quantized checkpoint is usually faster to load.
+  fp8: Qwen/Qwen3.8-27B-FP8     # ~31 GB
+
+speculative:
+  # Qwen3.8-27B ships its own MTP head (mtp_num_hidden_layers: 1), used with spec: nextn.
+  # No EAGLE-3 draft model exists for it, so no layout uses eagle3.
+  eagle3_draft: null  # EAGLE-3 draft model; only needed by layouts with spec: eagle3
+  # Defaults for every layout that uses speculative decoding; a layout can override them.
+  # With eagle_topk 1, num_draft_tokens must be num_steps + 1.
+  num_steps: 3
+  eagle_topk: 1
+  num_draft_tokens: 4
+
+client:
+  profile: L          # bench/run_serving.py profile L = 27,000 input / 1,000 output tokens, output forced
+  prompts: 30         # per concurrency level, after 2 warmup requests
+  concurrency: [1]    # default for layouts that don't set their own
+
+slo:
+  e2e_ms: 4000        # every call must finish in under 4 s ...
+  percentile: p99     # ... at this percentile (p90, p95 or p99)
+  at_concurrency: 1   # judged at this concurrency level
+
+server:  # identical for every layout, so only the layout settings differ between runs
+  context_length: 32768
+  mem_fraction_static: 0.85
+  chunked_prefill_size: 8192   # fixed in Step 1; tuned in Step 2, where requests share the GPU
+  disable_radix_cache: true    # random prompts shouldn't hit the cache anyway; keeps TTFT honest
+  extra_args: []               # more launch_server flags for every layout, e.g. ["--cuda-graph-max-bs", "8"]
+
+# spec: none | eagle3 | nextn (nextn = the model's own MTP heads, if the checkpoint ships them)
+# Every layout uses speculative decoding. Order: L0 first.
+# Skip L3 if L2 fails (TP 4 is slower than TP 8 for a single call).
+layouts:
+  L0:
+    tp: 8
+    weights: bf16
+    spec: nextn
+    concurrency: [1, 2]
+    note: reproduce the earlier benchmark (p95 about 4.33 s at concurrency 2)
+  L2:
+    tp: 8
+    weights: fp8
+    spec: nextn
+    note: fastest likely layout; the main candidate for under 4 s
+  L3:
+    tp: 4
+    weights: fp8
+    spec: nextn
+    note: can a 4-GPU replica pass? halves the GPUs per replica
+
+  # L4: tune how far ahead MTP drafts, on the winner of L2/L3 (default is 3 steps).
+  # Before running, set tp and weights below to that winner's.
+  L4a:
+    tp: 8
+    weights: fp8
+    spec: nextn
+    num_steps: 2
+    num_draft_tokens: 3
+    note: shorter draft (2 steps)
+  L4b:
+    tp: 8
+    weights: fp8
+    spec: nextn
+    num_steps: 5
+    num_draft_tokens: 6
+    note: longer draft (5 steps)
+
+modal:
+  # Pinned to the same SGLang version as the local .venv (1.0.0), which supports
+  # Qwen3.8's architecture and MTP head and has the sglang.benchmark.serving client.
+  sglang_image: lmsysorg/sglang:v1.0.0
+  timeout_s: 7200               # hard limit for one layout's container
+  server_ready_timeout_s: 2400  # first start downloads the weights (~56 GB BF16, ~31 GB FP8)
+  hf_secret: null               # name of a Modal secret holding HF_TOKEN (Qwen3.8-27B is not gated)
+  volumes:
+    hf_cache: qwen-bench-hf-cache  # model weights, kept between runs
+    results: qwen-bench-results    # raw results, one folder per layout run
