@@ -1,9 +1,47 @@
 # Qwen3.8-27B on H200: benchmarking progress report
 
-As of 2026-12-05. Status: Step 1 layout L0 measured; Step 2 (steady random arrivals) running;
-other layouts not run yet.
+As of 2026-12-05. Status: Step 1 layout L0 measured; Step 2 (steady random arrivals) measured;
+Step 3 (fleet behind a load balancer) not run yet, as Modal had no free capacity.
 
-## Summary
+## Executive statement
+
+> **Qwen3.8-27B (BF16, built-in MTP speculative decoding, SGLang 1.0) serves 1 QPS of LLM
+> calls (27K input / 1K output tokens each) on 24 H200 GPUs (3 servers × 8 GPUs), at
+> about 3.0 s median and 4.8 s p90 per call. With 32 H200 GPUs (4 servers), p90 is 4.2 s
+> and p95 is 5.0 s. These GPU counts include no failover or headroom.**
+
+Confidence: medium. The numbers come from Step 2: random (Poisson) arrivals sent to one
+8×H200 server at its share of 1 QPS. Splitting random traffic blindly across N servers
+gives every server exactly this load, so these are worst-case numbers for an N-server fleet;
+a least-loaded load balancer can only do better.
+
+| H200 GPUs for 1 QPS | Servers | Load per server | E2E p50 | p90 | p95 | p99 | Calls in progress, fleet average |
+|---|---|---|---|---|---|---|---|
+| 16 | 2 | 0.5 req/s | 3.46 s | 6.73 s | 8.07 s | 9.43 s | 4.0 |
+| 24 | 3 | 0.333 req/s | 3.04 s | 4.84 s | 5.17 s | 6.94 s | 3.3 |
+| 32 | 4 | 0.25 req/s | 2.88 s | 4.23 s | 4.99 s | 6.39 s | 3.2 |
+
+Notes for the reader:
+
+- **p99 is above 6 s at every size measured.** If the target is p99 in the 4.x s range,
+  the count is above 32 GPUs; a queueing estimate suggests about 48. That is not measured.
+- **Per LLM call, not per user request.** A request makes about 6 sequential calls at p90.
+- **Production needs more.** The capacity model (3 sites, survive the loss of one, 25%
+  headroom) multiplies these counts by about 1.9 before rounding to whole servers.
+- **Sample size.** One run, 200 calls per level; each p99 rests on the 2 slowest calls.
+- **To reach high confidence:** run Step 3 on the real fleet (24 or 32 GPUs behind the load
+  balancer) at 1 QPS, a 1-hour soak, and a whole-request replay with 6 sequential calls.
+
+**What "32 GPUs (4 servers)" means for concurrency.** By Little's law, calls in progress =
+arrival rate × time per call: 1 QPS × about 3.1 s ≈ 3 calls in progress across the fleet
+on average (measured: 0.79 per server × 4 servers ≈ 3.2). With 4 servers, up to 4 calls can
+each have a server to themselves, which is the fastest case (Step 1: p99 3.10 s at one call
+per server). Random arrivals sometimes bring a 5th call while all 4 are busy, and then two
+calls share a server. In Step 2 the traffic was split blindly, so two calls could share a
+server even while another sat idle; that is what produces the p95/p99 tail. A load
+balancer that sends each call to an idle server removes most of those overlaps.
+
+## Step 1 summary
 
 Qwen3.8-27B on 8×H200 meets the 4 s per-call target when it serves one request at a
 time: p99 end-to-end (E2E) latency is **3.10 s** for a call with 27,000 input and
@@ -21,8 +59,8 @@ depends on which percentile the 4 s target applies to:
 
 **These are unvalidated baselines.** They divide 1 QPS by one replica's throughput under
 fixed concurrency, from 30 requests per level. They include no headroom or site failover,
-and nobody has yet measured latency when requests arrive at random times, as real traffic
-does. Step 2 measures exactly that and is running now.
+and they assume requests arrive one after another. Step 2 (below) measured random
+arrivals, which give a longer tail; the executive statement above uses Step 2.
 
 **For review:** whether the 4 s target applies at p90 or p99. FP8 weights are out of scope
 by decision, so all layouts stay BF16.
@@ -102,10 +140,10 @@ fraction 0.85, chunked prefill 8,192, prefix cache off so every request processe
 
 Run `20261205-174416_step1_L0`: Qwen3.8-27B, BF16, TP 8, MTP (3 draft steps), 8×H200.
 
-| Concurrency | TTFT p50 | TTFT p99 | ITL p50 | ITL p99 | E2E p50 | E2E p90 | E2E p95 | E2E p99 | Requests/s | Output tok/s | Verdict |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 620 ms | 665 ms | 1.5 ms | 6.1 ms | 2.39 s | 2.95 s | 3.00 s | **3.10 s** | 0.409 | 409 | **Pass** |
-| 2 | 624 ms | 1,142 ms | 1.6 ms | 6.7 ms | 2.99 s | 3.93 s | 3.97 s | **4.21 s** | 0.633 | 633 | Over 4 s at p99 |
+| Concurrency | TTFT p50 | TTFT p99 | ITL p50 | ITL p99 | E2E p50 | E2E p90 | E2E p95 | E2E p99 | Requests/s | Output tok/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 620 ms | 665 ms | 1.5 ms | 6.1 ms | 2.39 s | 2.95 s | 3.00 s | **3.10 s** | 0.409 | 409 |
+| 2 | 624 ms | 1,142 ms | 1.6 ms | 6.7 ms | 2.99 s | 3.93 s | 3.97 s | **4.21 s** | 0.633 | 633 |
 
 TTFT is time to first token; ITL is time between output tokens.
 
@@ -118,6 +156,39 @@ decoding this fast. p99 leaves 0.9 s of margin under 4 s.
 p95 E2E of 4.33 s with 2 users (25,000 input tokens). This run measured 3.97 s at the
 same concurrency with slightly longer prompts, about 8% faster. The gap is small enough
 to treat Modal as a valid test bed; the newer SGLang version is the likely cause.
+
+## Step 2 results: random arrivals on one server
+
+Run `20261205-181234_step2_R0`: same layout as L0 (BF16, TP 8, MTP, 8×H200). Requests
+arrive as a Poisson process at a fixed rate, with no cap on how many run at once; 200
+requests per rate after 2 warmup requests; 27,000 input / 1,000 output tokens each. Each
+rate is one server's share of 1 QPS split over 4, 3 or 2 servers.
+
+| Rate per server | Same as 1 QPS over | Achieved req/s | Calls in progress (avg) | TTFT p50 | TTFT p99 | ITL p50 | ITL p99 | E2E p50 | E2E p90 | E2E p95 | E2E p99 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0.25 | 4 servers (32 H200) | 0.255 | 0.79 | 625 ms | 1,657 ms | 1.6 ms | 6.9 ms | 2.88 s | 4.23 s | 4.99 s | 6.39 s |
+| 0.333 | 3 servers (24 H200) | 0.339 | 1.11 | 628 ms | 2,415 ms | 1.6 ms | 7.1 ms | 3.04 s | 4.84 s | 5.17 s | 6.94 s |
+| 0.5 | 2 servers (16 H200) | 0.509 | 2.02 | 676 ms | 2,561 ms | 1.7 ms | 9.9 ms | 3.46 s | 6.73 s | 8.07 s | 9.43 s |
+
+All 600 requests completed. MTP acceptance length was 3.41 tokens per step.
+
+**What it shows.** The server keeps up with every rate (achieved rate matches the arrival
+rate), and the median stays near 3 s. The tail comes from overlapping calls: when a new
+call's 27,000-token prefill (about 0.6 s) runs while another call is generating, the
+generating call pauses. Time per output token (TPOT) is 2.2 ms at the median but 4.2,
+4.4 and 6.2 ms at p95 for the three rates, so a 1,000-token answer takes several seconds
+longer. At 0.25 req/s, roughly half of all calls arrive while another is still running
+(Poisson estimate: 1 − e^(−0.25 × 3 s) ≈ 53%), even though the server averages fewer than
+one call in progress.
+
+## Step 3 attempt: fleet behind a load balancer
+
+Step 3 sends 1 QPS for 15 minutes (900 calls) to 3 servers behind a least-loaded load
+balancer (`bench/lb.py`, at most 5 calls in progress across the fleet), using
+`bench/modal_step3.py` and `configs/step3_fleet.yaml`. Run `20261205-184709_step3_F0_n3`
+started, but Modal placed only 1 of the 3 servers (8×H200 each). It was stopped after
+about 8 minutes, before any traffic was sent. It needs Modal to provide 3–4 free 8×H200
+machines at the same time.
 
 ## GPU sizing: H200 per 1 QPS
 
@@ -213,7 +284,9 @@ container costs about $36 per hour.
 |---|---|---|
 | First attempt (L0 + L2, failed at startup) | seconds | ≈ $0 |
 | L0 | about 11 min of 8×H200, including the 56 GB weight download | ≈ $7 |
-| **Total** | | **≈ $7** |
+| Step 2 (R0, three rates) | about 35 min of 8×H200 | ≈ $21 |
+| Step 3 attempt (1 of 3 servers placed, stopped) | about 8 min of 8×H200 | ≈ $5 |
+| **Total** | | **≈ $33** |
 
 The BF16 weights are now cached on a Modal volume, so later BF16 runs skip the download.
 L4a and L4b would each cost about $6–10.
@@ -230,9 +303,8 @@ FP8 weights were considered and dropped by decision (2026-12-05).
 **Next steps once decided**
 
 1. Tune MTP draft length (L4a / L4b) on L0's layout.
-2. Step 2 (running): steady random arrivals at 1 QPS split over 2, 3 and 4 replicas;
-   then a finer concurrency sweep (1, 2, 3) and steady random arrivals at the target
-   rate, to find the operating point under realistic traffic.
+2. Step 2 is done (above). Step 3: run the fleet test (24 or 32 H200s behind the load
+   balancer at 1 QPS) once Modal has capacity, then a 1-hour soak.
 3. Whole-request replay (3, 6 and 10 sequential calls with shared context), the basis for
    final sizing.
 
