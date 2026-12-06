@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Workload and GPU capacity formulas (AGENT.md sections 5 and 7)."""
+"""Workload and GPU capacity formulas (AGENTS.md sections 5 and 7)."""
 import math
 from dataclasses import dataclass
 

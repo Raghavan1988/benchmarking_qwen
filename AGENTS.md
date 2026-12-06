@@ -1,4 +1,4 @@
-# AGENT.md — Qwen-on-SGLang Benchmarking Framework
+# AGENTS.md — Qwen-on-SGLang Benchmarking Framework
 
 This file tells an agent (human or AI) working in this repo **what we are measuring, why, and how**.
 The goal is a repeatable, defensible method for benchmarking **Qwen series models served with SGLang**

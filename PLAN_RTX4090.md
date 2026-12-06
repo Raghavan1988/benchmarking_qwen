@@ -1,6 +1,6 @@
 # Plan: Benchmarking Qwen on a single RTX 4090 (Laptop, 16 GB) with SGLang
 
-This plan applies the framework in [AGENT.md](AGENT.md) to the GPU in this machine.
+This plan applies the framework in [AGENTS.md](AGENTS.md) to the GPU in this machine.
 
 ## 0. Hardware on this machine (checked)
 
@@ -72,7 +72,7 @@ The full production-like shape (27K in / 1K out, 6 sequential calls) barely fits
 | S | 2,048 | 256 | 1 | ~20+ | Decode-bound throughput, batching behavior |
 | M | 8,192 | 512 | 1 | ~6 | Balanced; main saturation sweeps |
 | L | 27,000 | 1,000 | 1 | 1–2 | The production shape; prefill-heavy |
-| R (replay) | 4K shared prefix + 1–2K growing context per call | 512 | 3 / 6 / 10 (p50/p90/p99) | 2–4 requests in flight | Request-level, multi-call workflow (AGENT.md Phase 3) |
+| R (replay) | 4K shared prefix + 1–2K growing context per call | 512 | 3 / 6 / 10 (p50/p90/p99) | 2–4 requests in flight | Request-level, multi-call workflow (AGENTS.md Phase 3) |
 
 Output length is forced (ignore EOS), so decode cost stays controlled.
 

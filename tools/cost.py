@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Annual cost formulas (AGENT.md section 8). Prices are inputs, never hard-coded defaults."""
+"""Annual cost formulas (AGENTS.md section 8). Prices are inputs, never hard-coded defaults."""
 
 SECONDS_PER_YEAR = 365 * 24 * 3600
 
