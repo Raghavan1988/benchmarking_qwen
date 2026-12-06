@@ -2,6 +2,10 @@
 
 This plan applies the framework in [AGENTS.md](AGENTS.md) to the GPU in this machine.
 
+> **Status (2026-12-05): paused.** Work moved to Qwen3.8-27B on H200 (see AGENTS.md section 0).
+> The Qwen3-8B-FP8 B0 profile-M sweep finished concurrency 1 and 2; at concurrency 4 the GPU
+> faulted ("GPU requires reset") and the server stopped. The cause is not resolved.
+
 ## 0. Hardware on this machine (checked)
 
 | Item | Value |
