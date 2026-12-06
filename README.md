@@ -12,14 +12,14 @@ built-in MTP speculative decoding on SGLang 1.0.0, run on Modal.
 | Concurrent requests | E2E p50 | E2E p95 | E2E p99 | Throughput per 8-GPU replica | H200s per 1 QPS of LLM calls |
 |---|---|---|---|---|---|
 | 1 | 2.39 s | 3.00 s | **3.10 s** (pass) | 0.409 req/s | **24** |
-| 2 | 2.99 s | 3.97 s | 4.21 s (over 4 s) | 0.633 req/s | 16 at p95 only |
+| 2 | 2.99 s | 3.97 s | 4.21 s (over 4 s) | 0.633 req/s | 16 if the target is p90 or p95 |
 
 Confidence is medium-low: it is a per-call benchmark at fixed concurrency, 30 requests per
 level, one run. Full report, caveats and next steps:
 [reports/step1_progress_2026-12-05.md](reports/step1_progress_2026-12-05.md).
 
-**Open decisions:** whether the 4 s target is p99 or p95, and whether to run the FP8 layout
-(L2), which may allow two requests per replica at p99.
+**Open decision:** whether the 4 s target is p90 or p99 (16 vs 24 H200s per 1 QPS). A steady
+random-arrival test (Step 2) is running to confirm the count. FP8 weights are out of scope.
 
 ## Repository
 
@@ -40,6 +40,6 @@ Raw results are kept out of git in `results/`.
 
 ```bash
 ./run_tests.sh                                   # unit tests, no GPU needed
-python -m bench.step1 --layouts L0 L2            # free dry run: check the config, print commands
+python -m bench.step1 --layouts L0 L4a           # free dry run: check the config, print commands
 modal run bench/modal_step1.py --layouts L0      # run one layout on Modal (8×H200, about $6–10)
 ```
