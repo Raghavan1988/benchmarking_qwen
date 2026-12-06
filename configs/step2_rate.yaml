@@ -1,0 +1,32 @@
+# Step 2: does one replica hold the latency target under steady, random traffic?
+#
+# Step 1 sent requests at a fixed concurrency (closed loop). Real users arrive at random
+# times, so requests can pile up and the tail grows. Here requests arrive as a Poisson
+# process at fixed rates, with no cap on how many run at once (open loop).
+#
+# Each rate is one replica's share of 1 QPS of LLM calls spread over N replicas:
+#   0.25 req/s = 1 QPS over 4 replicas, 0.333 = over 3, 0.5 = over 2.
+# The lowest rate that still passes gives the replica count, and so the GPUs, for 1 QPS.
+# Poisson arrivals per replica are slightly pessimistic: a router spreading 1 QPS evenly
+# over N replicas sends each one smoother traffic than this.
+#
+#   python -m bench.step1 --config configs/step2_rate.yaml --layouts R0            # free dry run
+#   modal run bench/modal_step1.py --config configs/step2_rate.yaml --layouts R0    # run on Modal
+
+base: step1_latency.yaml  # model ids, server settings and Modal settings come from Step 1
+
+client:
+  prompts: 200  # per rate: 20 requests above p90, 2 above p99 (Step 1 used 30)
+
+slo:
+  e2e_ms: 4000
+  percentile: [p90, p99]  # the 4 s target's percentile is still open, so judge both
+  at_concurrency: null    # judge every rate
+
+layouts:
+  R0:
+    tp: 8
+    weights: bf16
+    spec: nextn
+    request_rates: [0.25, 0.333, 0.5]  # 1 QPS over 4, 3 and 2 replicas
+    note: L0's layout under Poisson arrivals at 1 QPS split over 4, 3 or 2 replicas
