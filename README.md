@@ -5,21 +5,29 @@ The method is in [AGENTS.md](AGENTS.md); its section 0 has the current status.
 
 ## Latest result (2026-12-05)
 
-**Qwen3.8-27B on 8×H200 keeps one LLM call under 4 s at p99.** The call is 27,000 input and
-1,000 output tokens. The layout is BF16 weights, tensor parallelism 8, and the model's
-built-in MTP speculative decoding on SGLang 1.0.0, run on Modal.
+> **Qwen3.8-27B (BF16, built-in MTP speculative decoding, SGLang 1.0) serves 1 QPS of LLM
+> calls (27K input / 1K output tokens each) on 24 H200 GPUs (3 servers × 8 GPUs), at
+> about 3.0 s median and 4.8 s p90 per call. With 32 H200 GPUs (4 servers), p90 is 4.2 s
+> and p95 is 5.0 s. These GPU counts include no failover or headroom.**
 
-| Concurrent requests | E2E p50 | E2E p95 | E2E p99 | Throughput per 8-GPU replica | H200s per 1 QPS of LLM calls |
-|---|---|---|---|---|---|
-| 1 | 2.39 s | 3.00 s | **3.10 s** (pass) | 0.409 req/s | **24** |
-| 2 | 2.99 s | 3.97 s | 4.21 s (over 4 s) | 0.633 req/s | 16 if the target is p90 or p95 |
+Measured on Modal with random (Poisson) arrivals sent to one 8×H200 server at its share
+of 1 QPS (Step 2, 200 calls per rate):
 
-Confidence is medium-low: it is a per-call benchmark at fixed concurrency, 30 requests per
-level, one run. Full report, caveats and next steps:
+| H200 GPUs for 1 QPS | Servers | Load per server | E2E p50 | p90 | p95 | p99 |
+|---|---|---|---|---|---|---|
+| 16 | 2 | 0.5 req/s | 3.46 s | 6.73 s | 8.07 s | 9.43 s |
+| 24 | 3 | 0.333 req/s | 3.04 s | 4.84 s | 5.17 s | 6.94 s |
+| 32 | 4 | 0.25 req/s | 2.88 s | 4.23 s | 4.99 s | 6.39 s |
+
+With one call at a time (Step 1), a server gives E2E p50 2.39 s and p99 3.10 s. The tail
+under random arrivals comes from calls overlapping on the same server.
+
+Confidence is medium: one run, one server, extrapolated to a fleet by even splitting. The
+fleet test behind a load balancer (Step 3) is built but not run yet; Modal could not place
+3 free 8×H200 servers at once. Full report, caveats and next steps:
 [reports/step1_progress_2026-12-05.md](reports/step1_progress_2026-12-05.md).
 
-**Open decision:** whether the 4 s target is p90 or p99 (16 vs 24 H200s per 1 QPS). A steady
-random-arrival test (Step 2) is running to confirm the count. FP8 weights are out of scope.
+**Open decision:** which percentile sets the GPU count. FP8 weights are out of scope; TP stays at 8.
 
 ## Repository
 
@@ -27,9 +35,11 @@ random-arrival test (Step 2) is running to confirm the count. FP8 weights are ou
 |---|---|
 | `AGENTS.md` | Method, rules for agents, current status (CLAUDE.md imports it) |
 | `reports/` | Reviewed summaries; start here |
-| `configs/step1_latency.yaml` | The Step 1 test: model ids, layouts, settings, 4 s pass rule |
+| `configs/step1_latency.yaml` | The Step 1 test: model ids, layouts, settings, 4 s target |
+| `configs/step2_rate.yaml`, `configs/step3_fleet.yaml` | Step 2 (random arrivals, one server) and Step 3 (fleet at 1 QPS) |
 | `bench/run_serving.py` | Concurrency sweep around SGLang's serving benchmark |
-| `bench/step1.py`, `bench/modal_step1.py` | Step 1 dry run and Modal runner |
+| `bench/step1.py`, `bench/modal_step1.py` | Dry run, and the Modal runner for Steps 1 and 2 |
+| `bench/modal_step3.py`, `bench/lb.py` | Step 3 fleet runner and its least-loaded load balancer |
 | `tools/` | Capacity, cost and GPU memory formulas |
 | `tests/` | Unit tests (no GPU needed) |
 | `PLAN_RTX4090.md` | Earlier laptop GPU plan (paused) |
@@ -42,4 +52,6 @@ Raw results are kept out of git in `results/`.
 ./run_tests.sh                                   # unit tests, no GPU needed
 python -m bench.step1 --layouts L0 L4a           # free dry run: check the config, print commands
 modal run bench/modal_step1.py --layouts L0      # run one layout on Modal (8×H200, about $6–10)
+modal run bench/modal_step1.py --config configs/step2_rate.yaml --layouts R0   # Step 2 (about $21)
+modal run bench/modal_step3.py --replicas 3      # Step 3: 3 servers at 1 QPS (about $45)
 ```
