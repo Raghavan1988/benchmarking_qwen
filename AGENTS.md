@@ -10,6 +10,35 @@ and turning the results into **GPU capacity and cost estimates** for a productio
 
 ---
 
+## 0. Current status (as of 2026-12-05)
+
+Read this first; the sections after it describe the full method, most of which is still ahead.
+
+**Active track: Qwen3.8-27B on H200, run on Modal.** The question is which layout keeps every
+LLM call (27,000 input / 1,000 output tokens, the p90 shape) under **4 s end to end at p99**,
+and how many GPUs that takes. Full write-up: [reports/step1_progress_2026-12-05.md](reports/step1_progress_2026-12-05.md).
+
+| Item | State |
+|------|-------|
+| Model | `Qwen/Qwen3.8-27B` (BF16) and `Qwen/Qwen3.8-27B-FP8`; speculative decoding uses the model's built-in MTP head (SGLang `NEXTN`). No EAGLE-3 draft exists for this model. |
+| Serving stack | SGLang 1.0.0, image `lmsysorg/sglang:v1.0.0`, pinned in `configs/step1_latency.yaml` |
+| Step 1 (fastest single call per layout) | **L0 done:** BF16, TP 8, MTP → p99 **3.10 s** at 1 user (pass), 4.21 s at 2 users (fail) |
+| Sizing at that latency | **24 H200s per 1 QPS of LLM calls** at p99 < 4 s (16 at p95 < 4 s) |
+| Not run yet | L2 (FP8, TP 8), L3 (FP8, TP 4), L4a/b (MTP draft length); Step 2 load sweep; request-level replay |
+| Decisions pending | p99 vs p95 as the target; whether to run L2 (held back by decision) |
+| Confidence | Medium-low: per-call benchmark at fixed low concurrency, 30 requests per level, one run |
+
+**Earlier track (paused):** RTX 4090 laptop plan in [PLAN_RTX4090.md](PLAN_RTX4090.md). The Qwen3-8B-FP8
+profile-M sweep finished concurrency 1 and 2, then the GPU faulted at concurrency 4 (not resolved).
+
+**How to work on the active track** (commands in §10):
+1. Change layouts or settings only in `configs/step1_latency.yaml`.
+2. Dry-run first (free): `python -m bench.step1 --layouts <ids>`.
+3. Run on Modal only with the user's go-ahead: each 8×H200 layout costs about $6–10 once weights are cached.
+4. Add results to a dated report in `reports/`; keep raw results in `results/` (gitignored).
+
+---
+
 ## 1. Why this exists (lessons that shape the design)
 
 Earlier capacity estimates for a multi-call LLM feature taught us these lessons, and the framework is built around them:
@@ -63,6 +92,7 @@ Benchmark a **matrix**, not one model. Pin exact model revisions in `configs/mod
 
 Speculative decoding options per model:
 - **Built-in MTP heads** (when the model ships them) → SGLang `NEXTN`/MTP path.
+  Qwen3.8-27B ships one MTP layer (`mtp_num_hidden_layers: 1`); this is the path in use.
 - **EAGLE / EAGLE-3 draft heads** → `--speculative-algorithm EAGLE` / `EAGLE3`.
 - **Small Qwen as draft model** (standalone draft) where supported.
 
@@ -198,32 +228,46 @@ Confidence levels:
 
 ---
 
-## 9. Repo layout (target)
+## 9. Repo layout
+
+Files marked `*` exist today; the rest are the target layout.
 
 ```
 configs/
+  step1_latency.yaml * # Step 1 test: model ids, layouts, client/server settings, 4 s pass rule, Modal settings
   models.yaml          # model id, revision, dtype, spec-decode options
   layouts.yaml         # TP/DP/EP sweeps per model
   workload.yaml        # traffic + token distributions (placeholders in git)
   slo.yaml             # TTFT / E2E / request-level latency targets
 server/
-  launch.sh            # wraps `python -m sglang.launch_server` from config
+  launch.sh          * # wraps `python -m sglang.launch_server` (laptop track)
 bench/
-  run_serving.py       # wraps `python -m sglang.bench_serving`, sweeps, writes JSONL
+  run_serving.py     * # wraps `python -m sglang.benchmark.serving`, sweeps concurrency, writes JSONL + summary.csv
+  step1.py           * # Step 1: validates the config, builds server/client commands, judges the SLO (dry run)
+  modal_step1.py     * # Step 1 on Modal: one H200 container per layout, client on the same machine
   workflow_replay.py   # multi-call request-level load generator (chat-completions-compatible HTTP API)
   stress.py            # long soak / failover test
 tools/
-  mem_calc.py          # weights + KV cache memory estimator
-  capacity.py          # D5 formulas
-  cost.py              # D6 formulas
+  mem_calc.py        * # weights + KV cache memory estimator
+  capacity.py        * # D5 formulas
+  cost.py            * # D6 formulas
   report.py            # results → markdown tables + charts
+tests/               * # unit tests for everything above (no GPU needed): ./run_tests.sh
 results/               # gitignored raw outputs; one dir per run_id
-reports/               # committed summaries (no sensitive data)
+reports/             * # committed summaries (no sensitive data)
 ```
 
 ---
 
 ## 10. Reference commands (verify flags against the pinned SGLang version)
+
+Step 1 on Modal (active track; needs `modal` logged in):
+```bash
+./run_tests.sh                                   # unit tests, no GPU
+python -m bench.step1 --layouts L0 L2            # free dry run: check config, print commands
+modal run bench/modal_step1.py --layouts L0      # run one layout on 8×H200
+modal volume get qwen-bench-results <group>_<layout> results/   # fetch raw results
+```
 
 Launch a server:
 ```bash
@@ -291,11 +335,11 @@ python -m sglang.bench_one_batch --model-path Qwen/<MODEL> --tp 8 \
 
 - [ ] Fill `configs/workload.yaml` (P50/P90/P99 calls, tokens, shared prefix length)
 - [ ] Fill `configs/slo.yaml` (per-call and request-level latency targets)
-- [ ] Phase 0 environment pinned; manifest writer works
-- [ ] Phase 1 fixed-shape baselines for each model × layout
+- [x] Phase 0 environment pinned; manifest writer works (SGLang 1.0.0 image on Modal)
+- [ ] Phase 1 fixed-shape baselines for each model × layout — in progress: Qwen3.8-27B L0 done; L2, L3 not run
 - [ ] Phase 2 saturation curves; operating points chosen
 - [ ] Phase 3 request-level replay at 0.5×–4× target load
 - [ ] Phase 4 optimization matrix (spec decode, FP8, chunked prefill, MoE options)
 - [ ] Phase 5 quality parity passed for chosen configs
 - [ ] Phase 6 stress + failover test at peak
-- [ ] Capacity + cost tables generated; confidence levels assigned; report written
+- [ ] Capacity + cost tables generated; confidence levels assigned; report written — progress report for L0 in `reports/`
