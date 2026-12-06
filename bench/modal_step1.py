@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Run the Step 1 layouts (configs/step1_latency.yaml) on Modal H200 GPUs.
+"""Run the H200 latency tests on Modal: Step 1 (configs/step1_latency.yaml, fixed
+concurrency) or Step 2 (configs/step2_rate.yaml, Poisson arrivals at fixed rates).
 
 Each layout gets its own container with as many GPUs as its TP (H200:8 or H200:4).
 The container starts the SGLang server, runs bench/run_serving.py against it on
@@ -11,6 +12,10 @@ model id or draft path fails before any GPU is rented.
   modal run bench/modal_step1.py --layouts L0       # run one layout
   modal run bench/modal_step1.py --layouts L2,L3    # several, one after another
   modal run bench/modal_step1.py --layouts L2,L3 --parallel   # several at once (more GPUs at a time)
+  modal run bench/modal_step1.py --config configs/step2_rate.yaml --layouts R0   # Step 2
+
+Modal settings (image, volumes, timeouts) always come from configs/step1_latency.yaml;
+other configs build on it with `base:`.
 
 The summary table prints at the end and is saved to results/step1/<group>.json.
 Raw results (per-level JSONL, GPU telemetry, server log) stay in the volume:
@@ -89,7 +94,8 @@ def _stop(server: subprocess.Popen) -> None:
          timeout=MODAL_CFG["timeout_s"])
 class Step1Runner:
     @modal.method()
-    def run(self, layout_id: str, run_id: str, git_sha: str | None) -> dict:
+    def run(self, layout_id: str, run_id: str, git_sha: str | None,
+            config: str = "configs/step1_latency.yaml") -> dict:
         import importlib.util
 
         import sglang
@@ -99,7 +105,7 @@ class Step1Runner:
             raise RuntimeError(f"SGLang {sglang.__version__} in this image has no sglang.benchmark.serving; "
                                "pin modal.sglang_image to a version that has it")
 
-        cfg = step1.load_config(REMOTE_ROOT / "configs" / "step1_latency.yaml")
+        cfg = step1.load_config(REMOTE_ROOT / config)
         layout = step1.expand_layout(cfg, layout_id)
         out = REMOTE_ROOT / "results" / run_id
         out.mkdir(parents=True, exist_ok=True)
@@ -125,6 +131,7 @@ class Step1Runner:
             rows = step1.read_summary(summary) if summary.exists() else []
             result = {
                 "run_id": run_id,
+                "config": config,
                 "layout": layout,
                 "gpu": f"{cfg['gpu']} x{layout['tp']}",
                 "sglang_version": sglang.__version__,
@@ -151,21 +158,23 @@ def _git_sha() -> str | None:
 
 
 @app.local_entrypoint()
-def main(layouts: str = "", parallel: bool = False):
+def main(layouts: str = "", parallel: bool = False, config: str = "configs/step1_latency.yaml"):
+    run_cfg = step1.load_config(LOCAL_ROOT / config)
     layout_ids = [x.strip() for x in layouts.split(",") if x.strip()]
-    errors = step1.validate(CFG, layout_ids)
+    errors = step1.validate(run_cfg, layout_ids)
     if errors:
         raise SystemExit("Config not ready, nothing was started:\n  " + "\n  ".join(errors)
-                         + f"\nKnown layouts: {', '.join(CFG['layouts'])}")
+                         + f"\nKnown layouts: {', '.join(run_cfg['layouts'])}")
 
-    group = f"{dt.datetime.now():%Y%m%d-%H%M%S}_step1"
+    test = pathlib.Path(config).stem.split("_")[0]  # "step1" or "step2"
+    group = f"{dt.datetime.now():%Y%m%d-%H%M%S}_{test}"
     sha = _git_sha()
     results, pending = [], []
     for layout_id in layout_ids:
-        layout = step1.expand_layout(CFG, layout_id)
-        runner = Step1Runner.with_options(gpu=f"{CFG['gpu']}:{layout['tp']}")()
-        args = (layout_id, f"{group}_{layout_id}", sha)
-        print(f"{layout_id}: {CFG['gpu']} x{layout['tp']}, {layout['weights']}, spec={layout['spec']}"
+        layout = step1.expand_layout(run_cfg, layout_id)
+        runner = Step1Runner.with_options(gpu=f"{run_cfg['gpu']}:{layout['tp']}")()
+        args = (layout_id, f"{group}_{layout_id}", sha, config)
+        print(f"{layout_id}: {run_cfg['gpu']} x{layout['tp']}, {layout['weights']}, spec={layout['spec']}"
               f" - {layout['note']}", flush=True)
         if parallel:
             pending.append((layout, runner.run.spawn(*args)))
@@ -181,7 +190,7 @@ def main(layouts: str = "", parallel: bool = False):
         except Exception as e:  # noqa: BLE001
             results.append({"layout": layout, "error": f"{type(e).__name__}: {e}".splitlines()[0]})
 
-    saved = LOCAL_ROOT / "results" / "step1" / f"{group}.json"
+    saved = LOCAL_ROOT / "results" / test / f"{group}.json"
     saved.parent.mkdir(parents=True, exist_ok=True)
     saved.write_text(json.dumps(results, indent=2))
     print("\n" + step1.format_table(results))
