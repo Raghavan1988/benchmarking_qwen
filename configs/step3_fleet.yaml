@@ -1,0 +1,36 @@
+# Step 3: can N replicas serve a sustained 1 QPS of LLM calls within ~4 s per call?
+#
+# Little's law: requests in flight (L) = arrival rate (lambda) x time per request (W).
+# At lambda = 1 QPS and W ~ 4 s, about 4 calls are in flight on average; the fleet-wide
+# cap of 5 leaves room for bursts. Requests arriving while 5 are in service wait at the
+# load balancer, and that wait counts in E2E latency.
+#
+# Setup (bench/modal_step3.py): N replicas, each 8xH200 with L0's layout, behind a
+# least-loaded load balancer (bench/lb.py). One client sends Poisson arrivals at 1 QPS
+# for `prompts` requests (900 = 15 minutes of sustained traffic).
+#
+# Pass: every request completes, achieved throughput >= 95% of 1 QPS, and E2E p90 and
+# p99 under 4 s. The load balancer also reports measured L, lambda and W.
+#
+#   python -m bench.step1 --config configs/step3_fleet.yaml --layouts F0               # free dry run
+#   modal run bench/modal_step3.py --replicas 3                                        # run on Modal
+
+base: step1_latency.yaml  # model ids, server settings and Modal settings come from Step 1
+
+client:
+  prompts: 900  # 15 minutes at 1 QPS: 90 requests above p90, 9 above p99
+
+slo:
+  e2e_ms: 4000
+  percentile: [p90, p99]
+  at_concurrency: null
+
+layouts:
+  F0:
+    tp: 8
+    weights: bf16
+    spec: nextn
+    request_rates: [1.0]   # sustained 1 QPS of LLM calls (Poisson arrivals)
+    replicas: 3            # default; override with --replicas after Step 2
+    max_inflight: 5        # fleet-wide cap: Little's law L = 1 QPS x ~4 s = 4, plus 1 for bursts
+    note: sustained 1 QPS over N replicas of L0's layout behind a least-loaded balancer
