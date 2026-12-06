@@ -37,5 +37,18 @@ def test_summarize_uses_last_line_and_known_keys():
     assert row["request_throughput"] == 1.5
     assert row["median_ttft_ms"] == 120.0
     assert "extra" not in row
-    assert set(row) == {"concurrency", *SUMMARY_KEYS}
+    assert set(row) == {"concurrency", "request_rate", *SUMMARY_KEYS}
+    assert row["request_rate"] is None
     assert row["p99_e2e_latency_ms"] is None
+
+
+def test_build_cmd_request_rate_uses_poisson_arrivals_without_a_cap():
+    cmd = build_cmd(30010, "m", 27000, 1000, 200, None, "out.jsonl", request_rate=1 / 3)
+    assert flag(cmd, "--request-rate") == "0.333333"
+    assert "--max-concurrency" not in cmd
+    assert flag(cmd, "--num-prompts") == "200"
+
+
+def test_summarize_records_the_request_rate():
+    row = summarize(json.dumps({"total_input_tokens": 5400000}), None, 0.25)
+    assert (row["concurrency"], row["request_rate"], row["total_input_tokens"]) == (None, 0.25, 5400000)
