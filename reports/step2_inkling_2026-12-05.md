@@ -5,6 +5,49 @@ Step 3 (2 servers behind the load balancer at 1 QPS, 2026-12-06) measured for In
 as a comparison with Qwen3.8-27B. Quality not measured.
 Qwen3.8-27B results: [step1_progress_2026-12-05.md](step1_progress_2026-12-05.md).
 
+## Executive statement: Inkling 2 Mini vs Qwen3.8-27B at 1 QPS (2026-12-06)
+
+> **Inkling 2 Mini serves 1 QPS of LLM calls (27K input / 1K output tokens each) on 8 H200
+> GPUs (2 servers × 4 GPUs behind a load balancer) at 2.4 s median, 3.6 s p90, 4.0 s p95 and
+> 4.6 s p99 per call, measured over 15 minutes of steady traffic. Qwen3.8-27B needs an
+> estimated 24–32 H200 GPUs (3–4 servers × 8 GPUs) for 3.0 s median and 4.2–4.8 s p90, with
+> p99 above 6 s. Inkling 2 Mini is 3–4× cheaper in GPUs at equal or better latency, but its
+> answer quality is not measured yet. GPU counts include no failover or headroom.**
+
+| | Inkling 2 Mini | Qwen3.8-27B |
+|---|---|---|
+| **H200s for 1 QPS** | **8** | 24 / 32 |
+| E2E p50 / p90 / p95 / p99 | 2.39 / 3.64 / 3.96 / 4.62 s | 24 GPUs: 3.04 / 4.84 / 5.17 / 6.94 s<br>32 GPUs: 2.88 / 4.23 / 4.99 / 6.39 s |
+| How it was measured | Real fleet behind the load balancer, 900 calls (Step 3) | One server at its share of 1 QPS, extrapolated with an even split (Step 2) |
+| Speed confidence | Medium-high | Medium |
+| Weights | NVFP4 / MXFP8 only | BF16 |
+| Speculative decoding | DSpark, 6.2 tokens accepted per step | MTP, 3.4 tokens accepted per step |
+| Answer quality | Not measured | Baseline |
+
+What a reader must know:
+
+1. **The comparison slightly favours Inkling.** Inkling's fleet was measured behind the load
+   balancer; Qwen's numbers assume a blind even split, which for Inkling gave p99 7.97 s
+   instead of 4.62 s on the same 8 GPUs. Qwen behind a load balancer would also improve, but
+   that is not measured: its 8-GPU servers make a 24–32 GPU fleet, above the Modal plan's
+   limit of 10 GPUs at a time.
+2. **Quality decides it, and it is not measured.** Inkling 2 Mini exists only in 4- and 8-bit
+   formats, which conflicts with the BF16-only decision. It must be compared with
+   Qwen3.8-27B on the task eval set before it can replace it.
+3. **Production needs about twice as many GPUs.** With 3 sites, surviving the loss of one,
+   and 25% headroom, the counts become roughly 16–24 H200s for Inkling 2 Mini and about
+   48–64 for Qwen3.8-27B, after rounding to whole servers.
+4. **These numbers are per LLM call.** A user request makes about 6 sequential calls at p90;
+   whole-request replay has not been run for either model.
+5. **Gaps in the test:** random-token prompts (DSpark's acceptance on real text is unknown);
+   one run per test; 4 of 900 Inkling calls rejected for exceeding the context limit and
+   missing from its tail; no 1-hour soak.
+
+**Recommendation:** treat Inkling 2 Mini as the lead candidate for cost. Before deciding, run
+(1) a quality check against Qwen3.8-27B on the task eval set, (2) a Step 3 rerun with a
+larger context limit and a 1-hour soak on 8 GPUs, and (3) a whole-request replay with
+6 sequential calls.
+
 ## Summary
 
 > **Inkling 2 Mini (NVFP4 / MXFP8, DSpark speculative decoding, SGLang) serves 1 QPS of LLM
