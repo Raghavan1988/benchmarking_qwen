@@ -2,7 +2,7 @@
 
 As of 2026-12-05. Status: Step 1 layout L0 measured; Step 2 (steady random arrivals) measured;
 Step 3 (fleet behind a load balancer) not run yet, as Modal had no free capacity.
-Inkling 2 Mini Step 2 measured as a comparison: see
+Inkling 2 Mini Steps 2 and 3 measured as a comparison: see
 [step2_inkling_2026-12-05.md](step2_inkling_2026-12-05.md) and the section below.
 
 ## Executive statement
@@ -46,15 +46,20 @@ balancer that sends each call to an idle server removes most of those overlaps.
 ## Comparison: Inkling 2 Mini
 
 Inkling 2 Mini (26.4B total, 5.4B effective active parameters, NVFP4 / MXFP8 weights, DSpark
-speculative decoding) was run through the same Step 2 test on 4×H200 servers (TP 4 / EP 4).
+speculative decoding) was run through the same Step 2 test on 4×H200 servers (TP 4 / EP 4),
+then through Step 3: 2 servers (8 H200s) behind the load balancer at 1 QPS for 900 calls.
 Full report: [step2_inkling_2026-12-05.md](step2_inkling_2026-12-05.md).
+
+**Step 3 (measured fleet): 8 H200s served 1 QPS at E2E p50 / p90 / p95 / p99 =
+2.39 / 3.64 / 3.96 / 4.62 s**, with 896 of 900 calls completed (4 prompts exceeded the
+32,768-token context limit after re-tokenization). Step 2 estimates for comparison:
 
 | H200 GPUs for 1 QPS | Qwen3.8-27B E2E p50 / p90 / p95 / p99 | Inkling 2 Mini E2E p50 / p90 / p95 / p99 |
 |---|---|---|
 | 32 | 2.88 / 4.23 / 4.99 / 6.39 s | — |
 | 24 | 3.04 / 4.84 / 5.17 / 6.94 s | — |
 | 16 | 3.46 / 6.73 / 8.07 / 9.43 s | 2.03 / 3.77 / 4.52 / 5.11 s |
-| 8 | — | 2.56 / 5.47 / 6.94 / 7.97 s |
+| 8 | — | 2.56 / 5.47 / 6.94 / 7.97 s (even split); **2.39 / 3.64 / 3.96 / 4.62 s behind the load balancer (Step 3)** |
 
 Inkling 2 Mini reaches lower latency on half the GPUs. The gain is all in decoding (TPOT
 p50 1.19 ms vs 2.19 ms; DSpark accepts 6.2 tokens per step vs 3.4 for Qwen's MTP head);
@@ -308,7 +313,8 @@ container costs about $36 per hour.
 | Step 2 (R0, three rates) | about 35 min of 8×H200 | ≈ $21 |
 | Step 3 attempt (1 of 3 servers placed, stopped) | about 8 min of 8×H200 | ≈ $5 |
 | Inkling 2 Mini Step 2 (I0, three rates) | about 48 min of 4×H200 | ≈ $14 |
-| **Total** | | **≈ $47** |
+| Inkling 2 Mini Step 3 (F1, 2 servers, 900 calls) | about 31 min of 2 × 4×H200 | ≈ $19 |
+| **Total** | | **≈ $66** |
 
 The BF16 weights are now cached on a Modal volume, so later BF16 runs skip the download.
 L4a and L4b would each cost about $6–10.
@@ -329,8 +335,8 @@ FP8 weights were considered and dropped by decision (2026-12-05).
    balancer at 1 QPS) once Modal has capacity, then a 1-hour soak.
 3. Whole-request replay (3, 6 and 10 sequential calls with shared context), the basis for
    final sizing.
-4. Inkling 2 Mini: quality comparison with Qwen3.8-27B on the task eval set, then Step 3
-   with 2 Inkling servers (8 H200s), which fits the 10-GPU limit.
+4. Inkling 2 Mini: quality comparison with Qwen3.8-27B on the task eval set; repeat Step 3
+   with a larger context limit and a 1-hour soak on 2 servers (8 H200s).
 
 ## Review feedback and changes
 
@@ -356,3 +362,5 @@ assuming a router spreads requests evenly. Testing 2–4 replicas behind a route
 - Test definition: `configs/step1_latency.yaml`; runner: `bench/modal_step1.py`.
 - Inkling 2 Mini Step 2: `results/step2/20261205-213619_step2.json`; config
   `configs/step2_inkling.yaml`.
+- Inkling 2 Mini Step 3: `results/step3/20261206-170558_step3_F1_n2.json`; config
+  `configs/step3_inkling.yaml`.
