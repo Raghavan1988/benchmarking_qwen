@@ -13,9 +13,12 @@ model id or draft path fails before any GPU is rented.
   modal run bench/modal_step1.py --layouts L2,L3    # several, one after another
   modal run bench/modal_step1.py --layouts L2,L3 --parallel   # several at once (more GPUs at a time)
   modal run bench/modal_step1.py --config configs/step2_rate.yaml --layouts R0   # Step 2
+  BENCH_CONFIG=configs/step2_inkling.yaml modal run bench/modal_step1.py --layouts I0  # other image
 
-Modal settings (image, volumes, timeouts) always come from configs/step1_latency.yaml;
-other configs build on it with `base:`.
+Modal settings (volumes, timeouts) come from configs/step1_latency.yaml; other configs
+build on it with `base:`. The SGLang image is fixed when Modal loads this file, before
+--config is read, so a config with its own modal.sglang_image is selected with the
+BENCH_CONFIG environment variable (which also becomes the --config default).
 
 The summary table prints at the end and is saved to results/step1/<group>.json.
 Raw results (per-level JSONL, GPU telemetry, server log) stay in the volume:
@@ -23,6 +26,7 @@ Raw results (per-level JSONL, GPU telemetry, server log) stay in the volume:
 """
 import datetime as dt
 import json
+import os
 import pathlib
 import shlex
 import subprocess
@@ -39,12 +43,16 @@ ROOT = LOCAL_ROOT if modal.is_local() else REMOTE_ROOT
 sys.path.insert(0, str(ROOT))
 from bench import step1  # noqa: E402
 
+DEFAULT_CONFIG = os.environ.get("BENCH_CONFIG", "configs/step1_latency.yaml")
 CFG = step1.load_config(ROOT / "configs" / "step1_latency.yaml")
 MODAL_CFG = CFG["modal"]
+# Only the image may differ between configs; it is read locally (the container already runs it).
+SGLANG_IMAGE = (step1.load_config(ROOT / DEFAULT_CONFIG)["modal"]["sglang_image"]
+                if modal.is_local() else MODAL_CFG["sglang_image"])
 PORT = 30000
 
 image = (
-    modal.Image.from_registry(MODAL_CFG["sglang_image"])
+    modal.Image.from_registry(SGLANG_IMAGE)
     .entrypoint([])  # the SGLang image's own entrypoint would get in Modal's way
     .env({"HF_HOME": HF_HOME})  # download weights into the cache volume
     .add_local_dir(LOCAL_ROOT / "bench", str(REMOTE_ROOT / "bench"), ignore=["**/__pycache__"])
@@ -135,7 +143,7 @@ class Step1Runner:
                 "layout": layout,
                 "gpu": f"{cfg['gpu']} x{layout['tp']}",
                 "sglang_version": sglang.__version__,
-                "image": MODAL_CFG["sglang_image"],
+                "image": cfg["modal"]["sglang_image"],
                 "git_sha": git_sha,
                 "server_cmd": shlex.join(server_cmd),
                 "client_cmd": shlex.join(client_cmd),
@@ -158,8 +166,12 @@ def _git_sha() -> str | None:
 
 
 @app.local_entrypoint()
-def main(layouts: str = "", parallel: bool = False, config: str = "configs/step1_latency.yaml"):
+def main(layouts: str = "", parallel: bool = False, config: str = DEFAULT_CONFIG):
     run_cfg = step1.load_config(LOCAL_ROOT / config)
+    if run_cfg["modal"]["sglang_image"] != SGLANG_IMAGE:
+        raise SystemExit(f"{config} needs image {run_cfg['modal']['sglang_image']}, but this app was built "
+                         f"with {SGLANG_IMAGE}. Run it as:\n  BENCH_CONFIG={config} modal run "
+                         f"bench/modal_step1.py --layouts {layouts}")
     layout_ids = [x.strip() for x in layouts.split(",") if x.strip()]
     errors = step1.validate(run_cfg, layout_ids)
     if errors:
