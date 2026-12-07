@@ -1,18 +1,27 @@
-# Inkling 2 Mini on H200: Step 2 report
+# Inkling 2 Mini on H200: Steps 2 and 3 report
 
-As of 2026-12-05. Status: Step 2 (steady random arrivals on one server) measured for
-Inkling 2 Mini, as a comparison with Qwen3.8-27B. Quality not measured.
+As of 2026-12-06. Status: Step 2 (steady random arrivals on one server, 2026-12-05) and
+Step 3 (2 servers behind the load balancer at 1 QPS, 2026-12-06) measured for Inkling 2 Mini,
+as a comparison with Qwen3.8-27B. Quality not measured.
 Qwen3.8-27B results: [step1_progress_2026-12-05.md](step1_progress_2026-12-05.md).
 
 ## Summary
 
 > **Inkling 2 Mini (NVFP4 / MXFP8, DSpark speculative decoding, SGLang) serves 1 QPS of LLM
-> calls (27K input / 1K output tokens each) on 16 H200 GPUs (4 servers × 4 GPUs) at about
-> 2.0 s median, 3.8 s p90, 4.5 s p95 and 5.1 s p99 per call. Qwen3.8-27B needs 32 H200s
-> for 4.2 s p90 and 5.0 s p95. These GPU counts include no failover or headroom.**
+> calls (27K input / 1K output tokens each) on 8 H200 GPUs (2 servers × 4 GPUs behind a
+> least-loaded load balancer) at 2.4 s median, 3.6 s p90, 4.0 s p95 and 4.6 s p99 per call,
+> measured over 15 minutes of steady traffic. Qwen3.8-27B needs an estimated 32 H200s for
+> 4.2 s p90 and 5.0 s p95. These GPU counts include no failover or headroom.**
 
-Confidence: medium for speed, the same method as Qwen's Step 2 (one server at its share of
-1 QPS, extrapolated to a fleet by even splitting). Answer quality has not been measured, and
+| Setup | H200s for 1 QPS | E2E p50 / p90 / p95 / p99 |
+|---|---|---|
+| Inkling 2 Mini, Step 3: 2 servers behind the load balancer (measured) | 8 | 2.39 / 3.64 / 3.96 / 4.62 s |
+| Inkling 2 Mini, Step 2: one server at 0.5 req/s (even split, estimated) | 8 | 2.56 / 5.47 / 6.94 / 7.97 s |
+| Inkling 2 Mini, Step 2: one server at 0.25 req/s (even split, estimated) | 16 | 2.03 / 3.77 / 4.52 / 5.11 s |
+| Qwen3.8-27B, Step 2: one server at 0.25 req/s (even split, estimated) | 32 | 2.88 / 4.23 / 4.99 / 6.39 s |
+
+Confidence: medium-high for speed. The 8-GPU figure is a measured fleet at 1 QPS (Step 3),
+not an extrapolation; one run, 900 calls. Answer quality has not been measured, and
 Inkling 2 Mini exists only in 4- and 8-bit formats, which reopens the BF16-only decision.
 
 ## Setup
@@ -66,6 +75,45 @@ At the same load per server (0.25 req/s):
 | Accept length | 3.40 | 6.23 |
 | E2E p50 | 2.88 s | 2.03 s |
 
+## Step 3 results: 2 servers behind the load balancer at 1 QPS
+
+Run `20261206-170558_step3_F1_n2`, config `configs/step3_inkling.yaml`, runner
+`bench/modal_step3.py`. Two servers in I0's layout (TP 4 / EP 4 on 4×H200, DSpark), each
+reached through a Modal tunnel, behind `bench/lb.py` (least-loaded routing, at most 8 calls
+in service across the fleet). The client sent Poisson arrivals at 1 QPS for 900 calls
+(15 minutes), after 2 warmup calls.
+
+| Measure | Value |
+|---|---|
+| Load | target 1.0 req/s, achieved 0.997 req/s |
+| Completed | 896 of 900 (4 rejected as too long, see below) |
+| E2E p50 / p90 / p95 / p99 | 2.39 / 3.64 / 3.96 / 4.62 s |
+| TTFT p50 / p99 | 921 / 2,121 ms |
+| ITL p50 / p99 | 1.0 / 6.0 ms |
+| Calls in progress (Little's law) | 1.00/s × 2.51 s = 2.51; measured 2.51 on average, peak 12 |
+| Calls in service | peak 8 (the cap) |
+| Waits at the load balancer | 21 calls waited more than 10 ms; p99 wait 1.0 s, longest 1.7 s |
+| Split between servers | 449 / 453 calls |
+| DSpark accept length | 6.13 / 6.18 per server |
+
+On the same 8 GPUs, least-loaded routing cut p99 from 7.97 s (Step 2, blind split) to
+4.62 s, and p90 from 5.47 s to 3.64 s. Even split sends a second call to a busy server while
+the other is idle; the load balancer avoids that.
+
+**Rejected calls.** The client builds each prompt from 27,000 random token ids, decodes them
+to text and sends the text; the server tokenizes it again. Four prompts came out at
+31,908–35,999 tokens, above the 32,768-token context limit, and were rejected. On average
+the length holds: the two servers prefilled 24.17M tokens for 896 calls plus warmups, about
+26,900 per call. Individual calls vary in length, and the 4 longest are missing from the
+latency numbers, so the tail is slightly optimistic. Fix for later runs: a context limit of
+about 40K, or sending token ids.
+
+**Network.** Calls reach the servers through Modal tunnels. TTFT p50 is 921 ms against
+690–742 ms in Step 2 (client next to the server), so the tunnel adds roughly 0.2 s per call,
+which a production router next to its servers would not. The runner's "tunnel round trip"
+figure (about 1.1 s) times 5 separate `/health` requests that each open a new TLS connection;
+it is not the per-call cost.
+
 ## Why Inkling 2 Mini is faster
 
 The whole gap is in decoding. Prefill (time to first token) is about the same; time per
@@ -93,11 +141,14 @@ the prompt is prefilled in 4 chunks of 8,192 tokens.
   eval set (Phase 5) before it can replace it. Its weights are 4- and 8-bit only.
 - **Accept length on random prompts.** Speculative decoding was measured on random-token
   prompts; on real text it can be higher or lower, which moves decode time directly.
-- **Sample size.** One run, one seed, 200 calls per rate; each p99 rests on the 2 slowest calls.
+- **Sample size.** One run each. Step 2: 200 calls per rate, so each p99 rests on 2 calls.
+  Step 3: 900 calls, so p99 rests on 9.
   Per-call latencies were not saved, so no confidence intervals were computed.
-- **Fleet extrapolated.** Even splitting over N servers is assumed; no load-balancer test.
-  The Modal plan allows 10 GPUs at a time, so the 16-GPU fleet cannot be tested there;
-  the 8-GPU fleet (2 servers) can.
+- **Fleet.** The 8-GPU fleet (2 servers) was measured behind the load balancer (Step 3).
+  The 16-GPU figure is still an even-split estimate; the Modal plan allows 10 GPUs at a time.
+- **Prompt length varies.** Prompts are sent as text and re-tokenized by the server: about
+  26,900 tokens per call on average, but some calls are much longer; 4 of 900 exceeded the
+  32,768-token context limit in Step 3 and were rejected.
 - **No failover or headroom** in the GPU counts.
 - **Warmup.** Only 2 warmup calls; the image compiles kernels at runtime, which may inflate
   the first measured calls.
@@ -110,14 +161,15 @@ the prompt is prefilled in 4 chunks of 8,192 tokens.
 ## Cost
 
 About 48 minutes of 4×H200 at about $18 per hour (image pull, weight download, 17 minutes of
-server startup, then 3 rates): **≈ $14**.
+server startup, then 3 rates): **≈ $14** for Step 2. Step 3: about 31 minutes of 2 × 4×H200
+(about $36 per hour) plus a CPU driver: **≈ $19**. Total for Inkling 2 Mini: **≈ $33**.
 
 ## Next steps
 
 1. Quality comparison with Qwen3.8-27B on the task eval set.
-2. Step 3 with 2 Inkling servers (8 H200s) behind the load balancer at 1 QPS; fits the
-   10-GPU limit.
-3. Rerun with per-call latencies saved, more calls per rate and 2 seeds, to tighten p95/p99.
+2. Repeat Step 3 with a larger context limit (no rejected calls), per-call latencies saved
+   and a second seed; then a 1-hour soak on 2 servers.
+3. Whole-request replay (6 sequential calls with shared context) on the 2-server fleet.
 
 ## Where the data is
 
@@ -127,3 +179,8 @@ server startup, then 3 rates): **≈ $14**.
 - Client log: `results/logs/step2_inkling_I0.log`.
 - Config: `configs/step2_inkling.yaml`; runner: `bench/modal_step1.py` with
   `BENCH_CONFIG=configs/step2_inkling.yaml`.
+- Step 3 summary JSON: `results/step3/20261206-170558_step3_F1_n2.json`; raw results (client
+  JSONL, load-balancer stats, both server logs): Modal volume `qwen-bench-results`, folder
+  `20261206-170558_step3_F1_n2`; client log `results/logs/step3_inkling_F1.log`.
+- Step 3 config: `configs/step3_inkling.yaml`; runner: `bench/modal_step3.py` with
+  `BENCH_CONFIG=configs/step3_inkling.yaml --layout F1`.
