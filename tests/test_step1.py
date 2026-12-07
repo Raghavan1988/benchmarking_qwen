@@ -283,3 +283,40 @@ def test_server_host_defaults_to_localhost_and_can_open_for_tunnel(shipped):
     layout = step1.expand_layout(shipped, "L0")
     assert flag(step1.build_server_cmd(shipped, layout, 30000), "--host") == "127.0.0.1"
     assert flag(step1.build_server_cmd(shipped, layout, 30000, host="0.0.0.0"), "--host") == "0.0.0.0"
+
+
+INKLING = step1.ROOT / "configs" / "step2_inkling.yaml"
+
+
+def test_inkling_config_is_ready_and_builds_the_cookbook_command():
+    cfg = step1.load_config(INKLING)
+    assert step1.validate(cfg, ["I0"]) == []
+    assert cfg["modal"]["sglang_image"] == "lmsysorg/sglang:inkling-2-mini"
+    assert cfg["modal"]["volumes"]["hf_cache"] == "qwen-bench-hf-cache"  # rest comes from base
+    layout = step1.expand_layout(cfg, "I0")
+    assert layout["request_rates"] == [0.25, 0.5, 1.0]
+    cmd = step1.build_server_cmd(cfg, layout, 30000)
+    assert flag(cmd, "--model-path") == "thinkingmachines/Inkling-2-Mini"
+    assert (flag(cmd, "--tp"), flag(cmd, "--ep")) == ("4", "4")
+    assert flag(cmd, "--speculative-algorithm") == "DSPARK"
+    assert flag(cmd, "--attention-backend") == "fa4"
+    assert "--quantization" not in cmd
+
+
+def test_dspark_takes_no_draft_length_flags(cfg):
+    cfg["models"]["nvfp4"] = "org/model"
+    cfg["layouts"]["X"] = {"tp": 4, "ep": 4, "weights": "nvfp4", "spec": "dspark"}
+    assert step1.validate(cfg, ["X"]) == []
+    cmd = step1.build_server_cmd(cfg, step1.expand_layout(cfg, "X"), 30000)
+    assert not any(a.startswith("--speculative-num") or a == "--speculative-eagle-topk" for a in cmd)
+
+
+def test_nvfp4_layout_needs_its_own_checkpoint(cfg):
+    cfg["layouts"]["X"] = {"tp": 4, "weights": "nvfp4", "spec": "dspark"}
+    assert any("models.nvfp4" in e for e in step1.validate(cfg, ["X"]))
+
+
+def test_ep_is_optional_and_checked(cfg):
+    assert "--ep" not in step1.build_server_cmd(cfg, step1.expand_layout(cfg, "L0"), 30000)
+    cfg["layouts"]["X"] = {"tp": 8, "ep": 3, "weights": "bf16", "spec": "nextn"}
+    assert any("ep must be" in e for e in step1.validate(cfg, ["X"]))
