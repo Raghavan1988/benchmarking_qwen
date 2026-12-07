@@ -29,10 +29,15 @@ fleet test behind a load balancer (Step 3) is built but not run yet; Modal could
 
 **Open decision:** which percentile sets the GPU count. FP8 weights are out of scope; TP stays at 8.
 
-### Comparison: Inkling 2 Mini (2026-12-05)
+### Comparison: Inkling 2 Mini (2026-12-06)
 
-The same Step 2 test on Inkling 2 Mini (26.4B total, 5.4B effective active parameters,
-NVFP4 / MXFP8 weights, DSpark speculative decoding, TP 4 / EP 4 on 4×H200 servers):
+> **Inkling 2 Mini served 1 QPS on 8 H200s (2 servers × 4 GPUs behind the load balancer,
+> Step 3, measured) at 2.39 s median, 3.64 s p90, 3.96 s p95 and 4.62 s p99 per call.**
+> 896 of 900 calls completed; 4 prompts exceeded the 32,768-token context limit.
+
+Step 2 numbers for the same model (26.4B total, 5.4B effective active parameters,
+NVFP4 / MXFP8 weights, DSpark speculative decoding, TP 4 / EP 4 on 4×H200 servers), one
+server at its share of 1 QPS with an even split:
 
 | H200 GPUs for 1 QPS | Qwen3.8-27B E2E p50 / p90 / p95 / p99 | Inkling 2 Mini E2E p50 / p90 / p95 / p99 |
 |---|---|---|
@@ -54,7 +59,7 @@ weights exist only in 4- and 8-bit formats. Report:
 | `reports/` | Reviewed summaries; start here |
 | `configs/step1_latency.yaml` | The Step 1 test: model ids, layouts, settings, 4 s target |
 | `configs/step2_rate.yaml`, `configs/step3_fleet.yaml` | Step 2 (random arrivals, one server) and Step 3 (fleet at 1 QPS) |
-| `configs/step2_inkling.yaml` | Step 2 for Inkling 2 Mini (its own SGLang image) |
+| `configs/step2_inkling.yaml`, `configs/step3_inkling.yaml` | Steps 2 and 3 for Inkling 2 Mini (its own SGLang image) |
 | `bench/run_serving.py` | Concurrency sweep around SGLang's serving benchmark |
 | `bench/step1.py`, `bench/modal_step1.py` | Dry run, and the Modal runner for Steps 1 and 2 |
 | `bench/modal_step3.py`, `bench/lb.py` | Step 3 fleet runner and its least-loaded load balancer |
@@ -74,4 +79,5 @@ modal run bench/modal_step1.py --layouts L0      # run one layout on Modal (8×H
 modal run bench/modal_step1.py --config configs/step2_rate.yaml --layouts R0   # Step 2 (about $21)
 modal run bench/modal_step3.py --replicas 3      # Step 3: 3 servers at 1 QPS (about $45)
 BENCH_CONFIG=configs/step2_inkling.yaml modal run bench/modal_step1.py --layouts I0   # Inkling Step 2 (4×H200, about $14)
+BENCH_CONFIG=configs/step3_inkling.yaml modal run bench/modal_step3.py --layout F1    # Inkling Step 3 (2 × 4×H200, about $19)
 ```
