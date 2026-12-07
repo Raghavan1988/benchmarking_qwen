@@ -1,0 +1,50 @@
+# Step 2 for Inkling-2-Mini: one server under Poisson arrivals at fixed rates, like R0 for Qwen3.8-27B.
+#
+# Inkling-2-Mini (thinkingmachines/Inkling-2-Mini): looped MoE, 26.4B total / 5.4B effective active
+# parameters, 128 experts (top 8). It ships only as one ~20 GB checkpoint in mixed NVFP4 (experts of
+# layers 0-19) and MXFP8 (layers 20-23), so there is no BF16 run. Its DSpark draft head (3 layers) is
+# bundled in the checkpoint.
+#
+# Layout follows SGLang's Inkling-2-Mini cookbook recipe for H200: TP 4 with EP 4 (half a node).
+# EP must equal TP: the NVFP4 experts cannot be TP-sharded. The cookbook marks the H200 Balanced
+# recipe (no speculative decoding) as verified and the H200 DSpark recipe as not yet run on H200;
+# this layout uses DSpark, because every layout here runs with speculative decoding.
+#
+# Each rate is one 4-GPU server's share of 1 QPS of LLM calls:
+#   0.25 req/s = 1 QPS over 4 servers (16 H200s), 0.5 = over 2 (8 H200s), 1.0 = 1 server (4 H200s).
+# 0.25 req/s is also one of Qwen3.8-27B's Step 2 rates (R0, on 8 H200s), for a direct comparison.
+#
+#   python -m bench.step1 --config configs/step2_inkling.yaml --layouts I0                 # free dry run
+#   BENCH_CONFIG=configs/step2_inkling.yaml modal run bench/modal_step1.py --layouts I0     # run on Modal
+
+base: step1_latency.yaml  # client profile L (27,000 in / 1,000 out), shared server settings, Modal volumes
+
+models:
+  nvfp4: thinkingmachines/Inkling-2-Mini  # mixed NVFP4 / MXFP8 checkpoint, ~20 GB
+
+client:
+  prompts: 200  # per rate, same as Qwen's Step 2
+
+slo:
+  e2e_ms: 4000
+  percentile: [p90, p99]
+  at_concurrency: null    # judge every rate
+
+modal:
+  # Inkling-2-Mini support is not in an SGLang release yet; the cookbook names this image
+  # (built from sgl-project/sglang PR 51926) for NVIDIA Hopper and Blackwell.
+  sglang_image: lmsysorg/sglang:inkling-2-mini
+
+layouts:
+  I0:
+    tp: 4
+    ep: 4
+    weights: nvfp4
+    spec: dspark
+    request_rates: [0.25, 0.5, 1.0]  # 1 QPS over 4, 2 or 1 servers
+    # From the cookbook's H200 recipe. Left out: --context-length 131072 (shared 32768 is enough
+    # for 28K-token calls), --enable-multimodal and the reasoning/tool-call parsers and grammar
+    # backend (the benchmark sends plain token prompts, no images, chat or tools).
+    extra_args: [--attention-backend, fa4, --bf16-gemm-backend, torch, --dtype, bfloat16,
+                 --page-size, "128", --max-running-requests, "64"]
+    note: Inkling-2-Mini, cookbook H200 layout (TP 4 / EP 4) with DSpark, Poisson arrivals
