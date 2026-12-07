@@ -23,6 +23,10 @@ not; the driver measures it (rtt_ms in the result) so it can be reported.
 
   python -m bench.step1 --config configs/step3_fleet.yaml --layouts F0   # free dry run
   modal run bench/modal_step3.py --replicas 3                             # run on Modal
+  BENCH_CONFIG=configs/step3_inkling.yaml modal run bench/modal_step3.py --layout F1   # other image
+
+A config with its own modal.sglang_image is selected with the BENCH_CONFIG environment
+variable, because Modal fixes the image when it loads this file (as in modal_step1.py).
 
 Cost: N x 8 H200 at about $36 per replica-hour; a 15-minute run with startup is
 about 25 minutes per replica (N=3: about $45).
@@ -30,6 +34,7 @@ Raw results: modal volume get qwen-bench-results <run_id> results/
 """
 import datetime as dt
 import json
+import os
 import pathlib
 import shlex
 import subprocess
@@ -46,15 +51,19 @@ ROOT = LOCAL_ROOT if modal.is_local() else REMOTE_ROOT
 sys.path.insert(0, str(ROOT))
 from bench import step1  # noqa: E402
 
+DEFAULT_CONFIG = os.environ.get("BENCH_CONFIG", "configs/step3_fleet.yaml")
 CFG = step1.load_config(ROOT / "configs" / "step1_latency.yaml")
 MODAL_CFG = CFG["modal"]
+# Only the image may differ between configs; it is read locally (the container already runs it).
+SGLANG_IMAGE = (step1.load_config(ROOT / DEFAULT_CONFIG)["modal"]["sglang_image"]
+                if modal.is_local() else MODAL_CFG["sglang_image"])
 SERVER_PORT = 30000  # SGLang on each replica
 LB_PORT = 31000      # load balancer in the driver
 WARMUP_REQUESTS = 2  # run_serving sends these first; the load balancer does not record them
 POLL_S = 10
 
 image = (
-    modal.Image.from_registry(MODAL_CFG["sglang_image"])
+    modal.Image.from_registry(SGLANG_IMAGE)
     .entrypoint([])
     .env({"HF_HOME": HF_HOME})
     .add_local_dir(LOCAL_ROOT / "bench", str(REMOTE_ROOT / "bench"), ignore=["**/__pycache__"])
@@ -212,7 +221,7 @@ def drive(replicas: int, run_id: str, config: str, layout_id: str, dict_name: st
         result = {
             "run_id": run_id, "config": config, "layout": layout, "replicas": replicas,
             "gpus": replicas * layout["tp"], "gpu": cfg["gpu"],
-            "sglang_version": sglang.__version__, "image": MODAL_CFG["sglang_image"], "git_sha": git_sha,
+            "sglang_version": sglang.__version__, "image": cfg["modal"]["sglang_image"], "git_sha": git_sha,
             "client_cmd": shlex.join(client_cmd), "client_returncode": client.returncode,
             "rtt_ms": rtt, "row": row, "lb_stats": lb_stats,
             "verdict": step1.judge_fleet(row, cfg["slo"], target, cfg["client"]["prompts"]),
@@ -264,8 +273,12 @@ def format_result(result: dict) -> str:
 
 
 @app.local_entrypoint()
-def main(replicas: int = 0, config: str = "configs/step3_fleet.yaml", layout: str = "F0"):
+def main(replicas: int = 0, config: str = DEFAULT_CONFIG, layout: str = "F0"):
     run_cfg = step1.load_config(LOCAL_ROOT / config)
+    if run_cfg["modal"]["sglang_image"] != SGLANG_IMAGE:
+        raise SystemExit(f"{config} needs image {run_cfg['modal']['sglang_image']}, but this app was built "
+                         f"with {SGLANG_IMAGE}. Run it as:\n  BENCH_CONFIG={config} modal run "
+                         f"bench/modal_step3.py --layout {layout}")
     errors = step1.validate(run_cfg, [layout])
     lay = step1.expand_layout(run_cfg, layout) if not errors else None
     if lay and (len(lay["request_rates"]) != 1 or not lay["max_inflight"]):
