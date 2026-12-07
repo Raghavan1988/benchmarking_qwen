@@ -2,6 +2,8 @@
 
 As of 2026-12-05. Status: Step 1 layout L0 measured; Step 2 (steady random arrivals) measured;
 Step 3 (fleet behind a load balancer) not run yet, as Modal had no free capacity.
+Inkling 2 Mini Step 2 measured as a comparison: see
+[step2_inkling_2026-12-05.md](step2_inkling_2026-12-05.md) and the section below.
 
 ## Executive statement
 
@@ -40,6 +42,24 @@ per server). Random arrivals sometimes bring a 5th call while all 4 are busy, an
 calls share a server. In Step 2 the traffic was split blindly, so two calls could share a
 server even while another sat idle; that is what produces the p95/p99 tail. A load
 balancer that sends each call to an idle server removes most of those overlaps.
+
+## Comparison: Inkling 2 Mini
+
+Inkling 2 Mini (26.4B total, 5.4B effective active parameters, NVFP4 / MXFP8 weights, DSpark
+speculative decoding) was run through the same Step 2 test on 4×H200 servers (TP 4 / EP 4).
+Full report: [step2_inkling_2026-12-05.md](step2_inkling_2026-12-05.md).
+
+| H200 GPUs for 1 QPS | Qwen3.8-27B E2E p50 / p90 / p95 / p99 | Inkling 2 Mini E2E p50 / p90 / p95 / p99 |
+|---|---|---|
+| 32 | 2.88 / 4.23 / 4.99 / 6.39 s | — |
+| 24 | 3.04 / 4.84 / 5.17 / 6.94 s | — |
+| 16 | 3.46 / 6.73 / 8.07 / 9.43 s | 2.03 / 3.77 / 4.52 / 5.11 s |
+| 8 | — | 2.56 / 5.47 / 6.94 / 7.97 s |
+
+Inkling 2 Mini reaches lower latency on half the GPUs. The gain is all in decoding (TPOT
+p50 1.19 ms vs 2.19 ms; DSpark accepts 6.2 tokens per step vs 3.4 for Qwen's MTP head);
+prefill is about the same. Its answer quality has not been measured, and its weights exist
+only in 4- and 8-bit formats, which conflicts with the BF16-only decision.
 
 ## Step 1 summary
 
@@ -188,7 +208,8 @@ balancer (`bench/lb.py`, at most 5 calls in progress across the fleet), using
 `bench/modal_step3.py` and `configs/step3_fleet.yaml`. Run `20261205-184709_step3_F0_n3`
 started, but Modal placed only 1 of the 3 servers (8×H200 each). It was stopped after
 about 8 minutes, before any traffic was sent. It needs Modal to provide 3–4 free 8×H200
-machines at the same time.
+machines at the same time. The Modal plan allows at most 10 GPUs at a time, which explains
+why only one 8-GPU server was placed: a fleet of 8-GPU servers cannot be tested on this plan.
 
 ## GPU sizing: H200 per 1 QPS
 
@@ -286,7 +307,8 @@ container costs about $36 per hour.
 | L0 | about 11 min of 8×H200, including the 56 GB weight download | ≈ $7 |
 | Step 2 (R0, three rates) | about 35 min of 8×H200 | ≈ $21 |
 | Step 3 attempt (1 of 3 servers placed, stopped) | about 8 min of 8×H200 | ≈ $5 |
-| **Total** | | **≈ $33** |
+| Inkling 2 Mini Step 2 (I0, three rates) | about 48 min of 4×H200 | ≈ $14 |
+| **Total** | | **≈ $47** |
 
 The BF16 weights are now cached on a Modal volume, so later BF16 runs skip the download.
 L4a and L4b would each cost about $6–10.
@@ -307,6 +329,8 @@ FP8 weights were considered and dropped by decision (2026-12-05).
    balancer at 1 QPS) once Modal has capacity, then a 1-hour soak.
 3. Whole-request replay (3, 6 and 10 sequential calls with shared context), the basis for
    final sizing.
+4. Inkling 2 Mini: quality comparison with Qwen3.8-27B on the task eval set, then Step 3
+   with 2 Inkling servers (8 H200s), which fits the 10-GPU limit.
 
 ## Review feedback and changes
 
@@ -330,3 +354,5 @@ assuming a router spreads requests evenly. Testing 2–4 replicas behind a route
   volume `qwen-bench-results`.
 - Summary JSON: `results/step1/20261205-174416_step1.json`.
 - Test definition: `configs/step1_latency.yaml`; runner: `bench/modal_step1.py`.
+- Inkling 2 Mini Step 2: `results/step2/20261205-213619_step2.json`; config
+  `configs/step2_inkling.yaml`.
