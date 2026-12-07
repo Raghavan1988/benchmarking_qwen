@@ -25,8 +25,10 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = ROOT / "configs" / "step1_latency.yaml"
 
-WEIGHTS = ("bf16", "fp8")
-SPEC_ALGORITHMS = {"none": None, "eagle3": "EAGLE3", "nextn": "NEXTN"}  # config name -> SGLang name
+WEIGHTS = ("bf16", "fp8", "nvfp4")  # nvfp4 = a checkpoint shipped in NVFP4 (+ MXFP8), e.g. Inkling-2-Mini
+SPEC_ALGORITHMS = {"none": None, "eagle3": "EAGLE3", "nextn": "NEXTN",  # config name -> SGLang name
+                   "dspark": "DSPARK"}  # DSpark: Inkling-2 models' bundled MTP draft head
+SPEC_WITH_STEPS = ("eagle3", "nextn")  # algorithms that take the num_steps / topk / draft-token flags
 SPEC_KEYS = ("num_steps", "eagle_topk", "num_draft_tokens")
 PERCENTILES = ("p90", "p95", "p99")
 PLACEHOLDER = re.compile(r"^<.*>$")
@@ -72,6 +74,7 @@ def expand_layout(cfg: dict, layout_id: str) -> dict:
     layout = {
         "id": layout_id,
         "tp": raw["tp"],
+        "ep": raw.get("ep"),  # expert parallelism (MoE models); None = SGLang default
         "weights": raw["weights"],
         "spec": raw.get("spec", "none"),
         "concurrency": list(raw.get("concurrency", cfg["client"]["concurrency"])),
@@ -87,7 +90,13 @@ def expand_layout(cfg: dict, layout_id: str) -> dict:
 
 
 def model_path(cfg: dict, layout: dict) -> str:
-    """Checkpoint to serve: the FP8 one for FP8 layouts if configured, else the BF16 one."""
+    """Checkpoint to serve: the one for the layout's weights if configured, else the BF16 one.
+
+    An FP8 layout without an FP8 checkpoint quantizes the BF16 weights at startup; an nvfp4
+    layout needs its own checkpoint (models.nvfp4).
+    """
+    if layout["weights"] == "nvfp4":
+        return cfg["models"].get("nvfp4")
     if layout["weights"] == "fp8" and cfg["models"].get("fp8"):
         return cfg["models"]["fp8"]
     return cfg["models"]["bf16"]
@@ -120,6 +129,8 @@ def validate(cfg: dict, layout_ids: list[str]) -> list[str]:
 
         if layout["tp"] not in (1, 2, 4, 8):
             errors.append(f"{layout_id}: tp must be 1, 2, 4 or 8")
+        if layout["ep"] is not None and layout["ep"] not in (1, 2, 4, 8):
+            errors.append(f"{layout_id}: ep must be 1, 2, 4 or 8")
         if layout["weights"] not in WEIGHTS:
             errors.append(f"{layout_id}: weights must be one of {', '.join(WEIGHTS)}")
         if layout["spec"] not in SPEC_ALGORITHMS:
@@ -138,11 +149,11 @@ def validate(cfg: dict, layout_ids: list[str]) -> list[str]:
 
         path = model_path(cfg, layout)
         if not path or is_placeholder(path):
-            errors.append(f"{layout_id}: set the model id in models.bf16 / models.fp8 (now {path!r})")
+            errors.append(f"{layout_id}: set the model id in models.{layout['weights']} (now {path!r})")
 
         if layout["spec"] == "eagle3" and is_placeholder(cfg["speculative"].get("eagle3_draft") or "<>"):
             errors.append(f"{layout_id}: set speculative.eagle3_draft (EAGLE-3 draft model)")
-        if (layout["spec"] in ("eagle3", "nextn") and layout["eagle_topk"] == 1
+        if (layout["spec"] in SPEC_WITH_STEPS and layout["eagle_topk"] == 1
                 and layout["num_draft_tokens"] != layout["num_steps"] + 1):
             errors.append(f"{layout_id}: with eagle_topk 1, num_draft_tokens must be num_steps + 1")
     return errors
@@ -159,6 +170,7 @@ def build_server_cmd(cfg: dict, layout: dict, port: int, python: str = "python3"
     cmd = [python, "-m", "sglang.launch_server",
            "--model-path", model_path(cfg, layout),
            "--tp", str(layout["tp"]),
+           *(["--ep", str(layout["ep"])] if layout["ep"] else []),
            "--context-length", str(server["context_length"]),
            "--mem-fraction-static", str(server["mem_fraction_static"]),
            "--chunked-prefill-size", str(server["chunked_prefill_size"]),
@@ -174,9 +186,10 @@ def build_server_cmd(cfg: dict, layout: dict, port: int, python: str = "python3"
         cmd += ["--speculative-algorithm", algorithm]
         if layout["spec"] == "eagle3":
             cmd += ["--speculative-draft-model-path", cfg["speculative"]["eagle3_draft"]]
-        cmd += ["--speculative-num-steps", str(layout["num_steps"]),
-                "--speculative-eagle-topk", str(layout["eagle_topk"]),
-                "--speculative-num-draft-tokens", str(layout["num_draft_tokens"])]
+        if layout["spec"] in SPEC_WITH_STEPS:  # DSpark sets its own draft length
+            cmd += ["--speculative-num-steps", str(layout["num_steps"]),
+                    "--speculative-eagle-topk", str(layout["eagle_topk"]),
+                    "--speculative-num-draft-tokens", str(layout["num_draft_tokens"])]
 
     cmd += [str(a) for a in server.get("extra_args", [])] + layout["extra_args"]
     return cmd
@@ -287,7 +300,7 @@ def judge_fleet(row: dict | None, slo: dict, target_rate: float, prompts: int,
 
 def format_table(results: list[dict]) -> str:
     """One line per layout x load level: latency numbers only (milliseconds)."""
-    header = (f"{'layout':<6} {'tp':>2} {'wts':<4} {'spec':<6} {'level':>7} "
+    header = (f"{'layout':<6} {'tp':>2} {'wts':<5} {'spec':<6} {'level':>7} "
               f"{'TTFT p50':>8} {'TTFT p99':>8} {'ITL p50':>7} {'ITL p99':>7} "
               f"{'E2E p50':>7} {'E2E p90':>7} {'E2E p95':>7} {'E2E p99':>7} {'accept':>6}")
     lines = [header, "-" * len(header)]
@@ -298,7 +311,7 @@ def format_table(results: list[dict]) -> str:
 
     for result in results:
         layout = result["layout"]
-        prefix = f"{layout['id']:<6} {layout['tp']:>2} {layout['weights']:<4} {layout['spec']:<6}"
+        prefix = f"{layout['id']:<6} {layout['tp']:>2} {layout['weights']:<5} {layout['spec']:<6}"
         if result.get("error"):
             lines.append(f"{prefix} ERROR: {result['error']}")
             continue
