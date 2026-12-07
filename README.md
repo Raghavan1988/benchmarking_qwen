@@ -29,6 +29,23 @@ fleet test behind a load balancer (Step 3) is built but not run yet; Modal could
 
 **Open decision:** which percentile sets the GPU count. FP8 weights are out of scope; TP stays at 8.
 
+### Comparison: Inkling 2 Mini (2026-12-05)
+
+The same Step 2 test on Inkling 2 Mini (26.4B total, 5.4B effective active parameters,
+NVFP4 / MXFP8 weights, DSpark speculative decoding, TP 4 / EP 4 on 4×H200 servers):
+
+| H200 GPUs for 1 QPS | Qwen3.8-27B E2E p50 / p90 / p95 / p99 | Inkling 2 Mini E2E p50 / p90 / p95 / p99 |
+|---|---|---|
+| 32 | 2.88 / 4.23 / 4.99 / 6.39 s | — |
+| 24 | 3.04 / 4.84 / 5.17 / 6.94 s | — |
+| 16 | 3.46 / 6.73 / 8.07 / 9.43 s | 2.03 / 3.77 / 4.52 / 5.11 s |
+| 8 | — | 2.56 / 5.47 / 6.94 / 7.97 s |
+
+Inkling 2 Mini decodes about twice as fast (DSpark accepts 6.2 tokens per step vs 3.4 for
+Qwen's MTP head); prefill is about the same. Its answer quality is not measured yet, and its
+weights exist only in 4- and 8-bit formats. Report:
+[reports/step2_inkling_2026-12-05.md](reports/step2_inkling_2026-12-05.md).
+
 ## Repository
 
 | Path | What it is |
@@ -37,6 +54,7 @@ fleet test behind a load balancer (Step 3) is built but not run yet; Modal could
 | `reports/` | Reviewed summaries; start here |
 | `configs/step1_latency.yaml` | The Step 1 test: model ids, layouts, settings, 4 s target |
 | `configs/step2_rate.yaml`, `configs/step3_fleet.yaml` | Step 2 (random arrivals, one server) and Step 3 (fleet at 1 QPS) |
+| `configs/step2_inkling.yaml` | Step 2 for Inkling 2 Mini (its own SGLang image) |
 | `bench/run_serving.py` | Concurrency sweep around SGLang's serving benchmark |
 | `bench/step1.py`, `bench/modal_step1.py` | Dry run, and the Modal runner for Steps 1 and 2 |
 | `bench/modal_step3.py`, `bench/lb.py` | Step 3 fleet runner and its least-loaded load balancer |
@@ -44,7 +62,8 @@ fleet test behind a load balancer (Step 3) is built but not run yet; Modal could
 | `tests/` | Unit tests (no GPU needed) |
 | `PLAN_RTX4090.md` | Earlier laptop GPU plan (paused) |
 
-Raw results are kept out of git in `results/`.
+Raw results are kept out of git in `results/`. The Modal plan allows at most 10 GPUs at
+a time, so Step 3 with 8-GPU servers needs a larger plan.
 
 ## Running
 
@@ -54,4 +73,5 @@ python -m bench.step1 --layouts L0 L4a           # free dry run: check the confi
 modal run bench/modal_step1.py --layouts L0      # run one layout on Modal (8×H200, about $6–10)
 modal run bench/modal_step1.py --config configs/step2_rate.yaml --layouts R0   # Step 2 (about $21)
 modal run bench/modal_step3.py --replicas 3      # Step 3: 3 servers at 1 QPS (about $45)
+BENCH_CONFIG=configs/step2_inkling.yaml modal run bench/modal_step1.py --layouts I0   # Inkling Step 2 (4×H200, about $14)
 ```
