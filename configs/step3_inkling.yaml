@@ -1,0 +1,38 @@
+# Step 3 for Inkling-2-Mini: sustained 1 QPS of LLM calls to 2 servers behind the load balancer.
+#
+# Same test as configs/step3_fleet.yaml (Qwen3.8-27B), on Inkling-2-Mini servers in Step 2's
+# layout I0 (TP 4 / EP 4 on 4xH200, DSpark). 2 servers = 8 H200s, which fits the Modal plan's
+# limit of 10 GPUs at a time.
+#
+# Step 2 measured one server at 0.5 req/s (its share of 1 QPS over 2 servers, split blindly):
+# E2E p50 / p90 / p95 / p99 = 2.56 / 5.47 / 6.94 / 7.97 s. Step 3 shows how much a least-loaded
+# load balancer improves on that blind split.
+#
+#   python -m bench.step1 --config configs/step3_inkling.yaml --layouts F1                    # free dry run
+#   BENCH_CONFIG=configs/step3_inkling.yaml modal run bench/modal_step3.py --layout F1         # run on Modal
+
+base: step2_inkling.yaml  # model id, Inkling SGLang image; through it, Step 1's server and Modal settings
+
+client:
+  prompts: 900  # 15 minutes at 1 QPS: 90 requests above p90, 9 above p99
+
+slo:
+  e2e_ms: 4000
+  percentile: [p90, p99]
+  at_concurrency: null
+
+layouts:
+  F1:
+    tp: 4
+    ep: 4
+    weights: nvfp4
+    spec: dspark
+    request_rates: [1.0]   # sustained 1 QPS of LLM calls (Poisson arrivals)
+    replicas: 2            # 2 x 4 H200 = 8 GPUs
+    # Fleet-wide cap on calls in service: 4 per server. Little's law at ~2.5 s per call gives
+    # about 2.5 calls in progress on average; the cap only guards against a runaway queue, as
+    # one server sharing several calls is faster than calls waiting at the load balancer.
+    max_inflight: 8
+    extra_args: [--attention-backend, fa4, --bf16-gemm-backend, torch, --dtype, bfloat16,
+                 --page-size, "128", --max-running-requests, "64"]
+    note: sustained 1 QPS over 2 Inkling-2-Mini servers (I0's layout) behind a least-loaded balancer
