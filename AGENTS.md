@@ -26,8 +26,8 @@ The user accepts 4.x s; report latency as plain numbers, without pass/fail label
 | Step 2 (Poisson arrivals on one server at its share of 1 QPS) | **Done:** E2E p50 / p90 / p95 / p99 = 2.88 / 4.23 / 4.99 / 6.39 s at 0.25 req/s; 3.04 / 4.84 / 5.17 / 6.94 s at 0.333; 3.46 / 6.73 / 8.07 / 9.43 s at 0.5 |
 | **Executive statement** | **24 H200s (3 servers) serve 1 QPS at ~3.0 s median, 4.8 s p90 per call; 32 H200s (4 servers) give 4.2 s p90, 5.0 s p95.** p99 stays above 6 s at both sizes. No failover or headroom included. |
 | Step 3 (fleet of N servers behind `bench/lb.py` at 1 QPS) | Built (`bench/modal_step3.py`, `configs/step3_fleet.yaml`); the first attempt was stopped because Modal placed only 1 of 3 8×H200 servers. The Modal plan allows at most 10 GPUs at a time, so fleets of 8-GPU servers need a larger plan. |
-| Comparison: Inkling 2 Mini | **Step 2 done** (`configs/step2_inkling.yaml`, image `lmsysorg/sglang:inkling-2-mini`): NVFP4 / MXFP8 weights, TP 4 / EP 4 on 4×H200, DSpark speculative decoding (accept length 6.2). E2E p50 / p90 / p95 / p99 = 2.03 / 3.77 / 4.52 / 5.11 s at 0.25 req/s (16 H200s per 1 QPS); 2.56 / 5.47 / 6.94 / 7.97 s at 0.5 (8 H200s); 5.80 / 15.31 / 18.13 / 21.69 s at 1.0 (overloaded). Quality not measured. Report: [reports/step2_inkling_2026-12-05.md](reports/step2_inkling_2026-12-05.md) |
-| Not run yet | Step 3 fleet test; L4a/b (MTP draft length); request-level replay; 1-hour soak; Inkling 2 Mini quality check |
+| Comparison: Inkling 2 Mini | **Step 3 done** (`configs/step3_inkling.yaml`): 2 servers (8 H200s) behind `bench/lb.py` at 1 QPS, 900 calls: E2E p50 / p90 / p95 / p99 = **2.39 / 3.64 / 3.96 / 4.62 s**; 896 of 900 completed (4 prompts exceeded the 32,768-token context after re-tokenization). **Step 2 done** (`configs/step2_inkling.yaml`, image `lmsysorg/sglang:inkling-2-mini`): NVFP4 / MXFP8 weights, TP 4 / EP 4 on 4×H200, DSpark speculative decoding (accept length 6.2). E2E p50 / p90 / p95 / p99 = 2.03 / 3.77 / 4.52 / 5.11 s at 0.25 req/s (16 H200s per 1 QPS); 2.56 / 5.47 / 6.94 / 7.97 s at 0.5 (8 H200s); 5.80 / 15.31 / 18.13 / 21.69 s at 1.0 (overloaded). Quality not measured. Report (Steps 2 and 3): [reports/step2_inkling_2026-12-05.md](reports/step2_inkling_2026-12-05.md) |
+| Not run yet | Qwen Step 3 fleet test (needs more than 10 GPUs); L4a/b (MTP draft length); request-level replay; 1-hour soak; Inkling 2 Mini quality check; Inkling Step 3 rerun with a larger context limit |
 | Decisions made | Qwen3.8-27B (not 3.5); BF16 only, no FP8; spec decoding always on; TP 8 only; 4.x s latency is acceptable |
 | Decisions pending | Which percentile (p90 / p95 / p99) sets the GPU count; whether Inkling 2 Mini (4- and 8-bit weights only) is a candidate despite the BF16-only decision |
 | Confidence | Medium: random-arrival benchmark on one server, extrapolated to a fleet by even splitting; 200 requests per rate, one run |
@@ -37,13 +37,14 @@ profile-M sweep finished concurrency 1 and 2, then the GPU faulted at concurrenc
 
 **How to work on the active track** (commands in §10):
 1. Change layouts or settings only in the configs (`step1_latency.yaml`; `step2_rate.yaml`,
-   `step3_fleet.yaml` and `step2_inkling.yaml` build on it with `base:`). A config with its own
+   `step3_fleet.yaml` and `step2_inkling.yaml` build on it with `base:`; `step3_inkling.yaml`
+   builds on `step2_inkling.yaml`). A config with its own
    `modal.sglang_image` runs with `BENCH_CONFIG=<config>` set, because Modal picks the image
    when it loads the runner.
 2. Dry-run first (free): `python -m bench.step1 --config <config> --layouts <ids>`.
 3. Run on Modal only with the user's go-ahead. An 8×H200 server costs about $36/hour: a Step 1
    layout about $6–10, Step 2 about $21, and Step 3 about $15 per server. A 4×H200 server costs
-   about $18/hour; the Inkling 2 Mini Step 2 cost about $14. The plan's limit is 10 GPUs at a time.
+   about $18/hour; the Inkling 2 Mini Step 2 cost about $14 and Step 3 (2 servers) about $19. The plan's limit is 10 GPUs at a time.
 4. Add results to a dated report in `reports/`; keep raw results in `results/` (gitignored).
 
 ---
@@ -247,6 +248,7 @@ configs/
   step2_rate.yaml    * # Step 2: Poisson arrivals at fixed rates on one server (base: step1_latency.yaml)
   step3_fleet.yaml   * # Step 3: 1 QPS to N servers behind the load balancer, cap 5 in service
   step2_inkling.yaml * # Step 2 for Inkling 2 Mini: TP 4 / EP 4, DSpark, own SGLang image
+  step3_inkling.yaml * # Step 3 for Inkling 2 Mini: 2 servers (8 H200s) at 1 QPS (base: step2_inkling.yaml)
   models.yaml          # model id, revision, dtype, spec-decode options
   layouts.yaml         # TP/DP/EP sweeps per model
   workload.yaml        # traffic + token distributions (placeholders in git)
@@ -285,6 +287,7 @@ modal run bench/modal_step1.py --layouts L0      # run one layout on 8×H200
 modal run bench/modal_step1.py --config configs/step2_rate.yaml --layouts R0   # Step 2
 modal run bench/modal_step3.py --replicas 3      # Step 3: 3 servers (24 H200s) at 1 QPS
 BENCH_CONFIG=configs/step2_inkling.yaml modal run bench/modal_step1.py --layouts I0   # Inkling 2 Mini Step 2
+BENCH_CONFIG=configs/step3_inkling.yaml modal run bench/modal_step3.py --layout F1    # Inkling 2 Mini Step 3
 modal volume get qwen-bench-results <group>_<layout> results/   # fetch raw results
 ```
 
@@ -355,7 +358,7 @@ python -m sglang.bench_one_batch --model-path Qwen/<MODEL> --tp 8 \
 - [ ] Fill `configs/workload.yaml` (P50/P90/P99 calls, tokens, shared prefix length)
 - [ ] Fill `configs/slo.yaml` (per-call and request-level latency targets)
 - [x] Phase 0 environment pinned; manifest writer works (SGLang 1.0.0 image on Modal)
-- [ ] Phase 1 fixed-shape baselines for each model × layout — in progress: Qwen3.8-27B L0 and Step 2 done; Inkling 2 Mini Step 2 done; Step 3 fleet test pending Modal capacity; FP8 layouts dropped
+- [ ] Phase 1 fixed-shape baselines for each model × layout — in progress: Qwen3.8-27B L0 and Step 2 done; Inkling 2 Mini Steps 2 and 3 done; Qwen Step 3 fleet test needs more than 10 GPUs; FP8 layouts dropped
 - [ ] Phase 2 saturation curves; operating points chosen
 - [ ] Phase 3 request-level replay at 0.5×–4× target load
 - [ ] Phase 4 optimization matrix (spec decode, FP8, chunked prefill, MoE options)
